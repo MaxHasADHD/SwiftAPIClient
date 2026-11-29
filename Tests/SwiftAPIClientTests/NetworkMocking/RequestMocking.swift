@@ -16,6 +16,11 @@ import os
 actor MockSession {
     private var mocks: [RequestMocking.MockedResponse] = []
     private let id = UUID()
+
+    /// URLs of every request this session received, in arrival order.
+    private(set) var requestedURLs: [URL] = []
+    /// URLs of requests cancelled before their mocked response was delivered.
+    private(set) var cancelledURLs: [URL] = []
     
     init() {
         SessionRegistry.shared.register(self, id: id)
@@ -35,6 +40,14 @@ actor MockSession {
     /// Remove all mocks from this session
     func removeAllMocks() {
         mocks.removeAll()
+    }
+
+    func recordRequest(to url: URL) {
+        requestedURLs.append(url)
+    }
+
+    func recordCancellation(of url: URL) {
+        cancelledURLs.append(url)
     }
     
     /// Find a mock for the given request. When multiple mocks share a URL,
@@ -100,6 +113,8 @@ private final class SessionRegistry: @unchecked Sendable {
 
 /// URLProtocol that works with actor-based MockSession for isolated test mocking
 final class SessionBoundMocking: URLProtocol, @unchecked Sendable {
+
+    private let loading = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     
     override class func canInit(with request: URLRequest) -> Bool {
         // Check if request has a mock session ID header
@@ -115,7 +130,7 @@ final class SessionBoundMocking: URLProtocol, @unchecked Sendable {
     }
     
     override func startLoading() {
-        Task {
+        let task = Task {
             guard let sessionIDString = self.request.value(forHTTPHeaderField: "X-Mock-ID"),
                   let sessionID = UUID(uuidString: sessionIDString),
                   let mockSession = SessionRegistry.shared.session(for: sessionID) else {
@@ -127,6 +142,10 @@ final class SessionBoundMocking: URLProtocol, @unchecked Sendable {
                 return
             }
             
+            if let url = self.request.url {
+                await mockSession.recordRequest(to: url)
+            }
+
             guard let mock = await mockSession.mock(for: self.request),
                   let url = self.request.url,
                   let response = mock.customResponse ??
@@ -139,6 +158,15 @@ final class SessionBoundMocking: URLProtocol, @unchecked Sendable {
                 ))
                 return
             }
+
+            if mock.loadingTime > 0 {
+                do {
+                    try await Task.sleep(for: .seconds(mock.loadingTime))
+                } catch {
+                    await mockSession.recordCancellation(of: url)
+                    return
+                }
+            }
             
             self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             
@@ -150,9 +178,14 @@ final class SessionBoundMocking: URLProtocol, @unchecked Sendable {
                 self.client?.urlProtocol(self, didFailWithError: error)
             }
         }
+        loading.withLock { $0 = task }
     }
     
-    override func stopLoading() { }
+    /// Called when the request is cancelled as well as after it finishes;
+    /// cancelling a finished load does nothing.
+    override func stopLoading() {
+        loading.withLock { $0?.cancel() }
+    }
 }
 
 // MARK: - Legacy Global Session (Deprecated)
