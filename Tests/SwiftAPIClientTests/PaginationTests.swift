@@ -334,6 +334,32 @@ struct PaginationTests {
         #expect(await requestedPages(session) == [1, 1])
     }
 
+    @Test("After a .stop the stream sends no more pages and ends with the page's error after the pages it delivered", .timeLimit(.minutes(1)))
+    func stopEndsPagedResults() async throws {
+        let session = MockSession()
+        try await mockPages(session, count: 30, slowPages: 3...30, replacing: [2: rateLimited(page: 2, retryAfter: 300)])
+
+        var received: [[Int]] = []
+        var thrown: (any Error)?
+        do {
+            let stream: AsyncThrowingStream<[Int], Error> = routeStoppingOnLongWaits(session).pagedResults()
+            for try await batch in stream {
+                received.append(batch)
+            }
+        } catch {
+            thrown = error
+        }
+
+        #expect(received == [items(onPage: 1)])
+        #expect(retryAfter(thrown) == 300)
+        try await waitUntil {
+            await cancelledPages(session) == requestedPages(session).filter { $0 >= 3 }
+        }
+        let requested = await requestedPages(session)
+        #expect(requested.starts(with: [1, 2]))
+        #expect(requested.allSatisfy { $0 <= 6 })
+    }
+
     // MARK: - Paged mocks
 
     private func route(_ session: MockSession) -> Route<PagedObject<[Int]>> {

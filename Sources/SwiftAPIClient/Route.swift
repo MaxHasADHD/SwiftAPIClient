@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import os
 
 public struct Route<T: Codable & Hashable & Sendable>: Sendable {
 
@@ -309,6 +310,9 @@ extension Route where T: PagedObjectProtocol {
     ///
     /// `retryLimit` is forwarded to every page request — pass `0` to fail fast
     /// instead of honoring `retry-after` waits.
+    ///
+    /// If the error handler answers `.stop` for a page, no more pages are sent,
+    /// and the stream ends with that page's error.
     public func pagedResults<Element>(
         maxConcurrentRequests preferredMaxConcurrentRequests: Int = 5,
         retryLimit: Int = 3
@@ -328,18 +332,25 @@ extension Route where T: PagedObjectProtocol {
 
                     // Use a semaphore to limit concurrency
                     let semaphore = AsyncSemaphore(value: preferredMaxConcurrentRequests)
+                    let isStopped = OSAllocatedUnfairLock(initialState: false)
                     let pages = 2...totalPages
 
                     try await withThrowingTaskGroup(of: (Int, [Element]).self) { group in
                         for pageIndex in pages {
                             // Acquire permit before starting new task
                             try await semaphore.acquire()
+                            if isStopped.withLock({ $0 }) { break }
 
                             group.addTask {
                                 do {
-                                    let pageResult = try await self.page(pageIndex).perform(retryLimit: retryLimit).object
+                                    let pageResult = try await self.page(pageIndex).send(retryLimit: retryLimit).object
                                     await semaphore.release()
                                     return (pageIndex, pageResult)
+                                } catch let stopped as RequestStopped {
+                                    // Set before releasing the permit, so the loop sees it when it wakes.
+                                    isStopped.withLock { $0 = true }
+                                    await semaphore.release()
+                                    throw stopped.error
                                 } catch {
                                     await semaphore.release()
                                     throw error
