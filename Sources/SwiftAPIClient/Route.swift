@@ -25,6 +25,8 @@ public struct Route<T: Codable & Hashable & Sendable>: Sendable {
     /// Replaces the client's base URL for this route. See `APIClient.mutableRequest`.
     public var baseURL: URL?
 
+    private var errorHandler: (@Sendable (RequestFailure) -> FailureResponse)?
+
     // MARK: - Lifecycle
 
     public init(
@@ -81,11 +83,29 @@ public struct Route<T: Codable & Hashable & Sendable>: Sendable {
         return copy
     }
 
+    // MARK: - Failure handling
+
+    /// Replaces the client's `errorHandler` for this request, and for every page of a paged fetch.
+    /// To adjust the client's decision rather than replace it, call `APIClient.errorResponse(to:)`
+    /// from the handler.
+    public func errorHandler(_ handler: @escaping @Sendable (RequestFailure) -> FailureResponse) -> Self {
+        var copy = self
+        copy.errorHandler = handler
+        return copy
+    }
+
     // MARK: - Perform
 
     public func perform(retryLimit: Int = 3) async throws -> T {
+        try await RequestStopped.unwrapping {
+            try await send(retryLimit: retryLimit)
+        }
+    }
+
+    /// Throws `RequestStopped` when the error handler answers `.stop`.
+    private func send(retryLimit: Int) async throws -> T {
         let request = try await createRequest()
-        return try await apiClient.perform(request: request, retryLimit: retryLimit)
+        return try await apiClient.perform(request: request, retryLimit: retryLimit, errorHandler: errorHandler)
     }
 
     private func createRequest() async throws -> URLRequest {
