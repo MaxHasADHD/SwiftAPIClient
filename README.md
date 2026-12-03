@@ -383,6 +383,13 @@ if !result.isComplete {
     print("Missing pages: \(result.failedPages.map(\.page)) of \(result.totalPages)")
 }
 
+// When a page's error handler answers .stop, no more pages are sent and the
+// ones in flight are cancelled. The result keeps the pages that arrived, and
+// stopError says why the fetch ended. (pagedResults finishes with that error.)
+if let stopError = result.stopError {
+    print("Stopped early: \(stopError)")
+}
+
 // Against APIs with long rate-limit cooldowns (Trakt waits 5 minutes),
 // pass retryLimit: 0 to fail fast instead of sleeping out the cooldown.
 let fastFail = try await client.listUsers().limit(100).fetchAllPages(retryLimit: 0)
@@ -436,6 +443,42 @@ let user: User = try await client.perform(request: request)
 
 // Custom retry limit
 let user: User = try await client.perform(request: request, retryLimit: 5)
+```
+
+### Deciding what happens to a failed request
+
+Every failed request, whether the server answered with an error or no response arrived at all, goes to an error handler. It answers with a `FailureResponse`:
+
+- `.retry(after:)`: send the request again after that many seconds.
+- `.fail`: throw the request's error. A paged fetch carries on with its other pages.
+- `.stop`: throw the request's error. A paged fetch also stops sending pages (see [Pagination](#pagination)).
+
+The handler receives a `RequestFailure`: the request, the `HTTPURLResponse` (`nil` when none arrived), the response body, the error your `ResponseHandler` threw, the attempt number and the `retryLimit`. The default, `APIClient.defaultErrorResponse(to:)`, is the automatic retry described above. A 401 on an authenticated request refreshes the token first; the handler sees it only if that doesn't help.
+
+Set a handler for the whole client:
+
+```swift
+let configuration = APIClient.Configuration(
+    baseURL: baseURL,
+    errorHandler: { failure in
+        // Rather than sit out a long rate limit, fail and let the app try again later.
+        if case .retry(let after) = failure.error as? APIError, after > 60 { return .fail }
+        return APIClient.defaultErrorResponse(to: failure)
+    }
+)
+```
+
+Or replace it for one route. Calling `client.errorResponse(to:)` builds on the client's handler:
+
+```swift
+let result = try await client.listUsers()
+    .errorHandler { failure in
+        switch client.errorResponse(to: failure) {
+        case .retry(let after) where after > 60: .stop
+        case let response: response
+        }
+    }
+    .fetchAllPages()
 ```
 
 ## Error Handling
