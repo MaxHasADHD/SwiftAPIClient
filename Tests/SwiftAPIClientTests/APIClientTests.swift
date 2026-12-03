@@ -266,7 +266,7 @@ struct APIClientRetryTests {
         )
         await mockSession.add(mock: rateLimitMock)
         
-        let configuration = APIClient.Configuration(baseURL: baseURL)
+        let configuration = APIClient.Configuration(baseURL: baseURL, errorHandler: APIClient.defaultErrorHandler(retryLimit: 2))
         let client = APIClient(
             configuration: configuration,
             session: mockSession.urlSession
@@ -280,7 +280,7 @@ struct APIClientRetryTests {
         
         // Start the request
         let task = Task {
-            try await client.perform(request: request, retryLimit: 2) as TestUser
+            try await client.perform(request: request) as TestUser
         }
         
         // After a short delay, replace the mock with a successful response
@@ -312,7 +312,7 @@ struct APIClientRetryTests {
         )
         await mockSession.add(mock: mock)
         
-        let configuration = APIClient.Configuration(baseURL: baseURL)
+        let configuration = APIClient.Configuration(baseURL: baseURL, errorHandler: APIClient.defaultErrorHandler(retryLimit: 2))
         let client = APIClient(
             configuration: configuration,
             session: mockSession.urlSession
@@ -326,7 +326,7 @@ struct APIClientRetryTests {
         
         // Should throw after exceeding retry limit
         do {
-            let _: TestUser = try await client.perform(request: request, retryLimit: 2)
+            let _: TestUser = try await client.perform(request: request)
             Issue.record("Expected retry error to be thrown")
         } catch let error as APIError {
             guard case .retry = error else {
@@ -364,7 +364,7 @@ struct APIClientRetryTests {
         
         // Custom errors should be thrown immediately without retry
         do {
-            let _: TestUser = try await client.perform(request: request, retryLimit: 3)
+            let _: TestUser = try await client.perform(request: request)
             Issue.record("Expected TestError to be thrown")
         } catch let error as TestError {
             #expect(error.message == "I'm a teapot")

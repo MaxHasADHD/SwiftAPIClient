@@ -16,13 +16,16 @@ import os
 actor MockSession {
     private var mocks: [RequestMocking.MockedResponse] = []
     private let id = UUID()
+    private let timeout: TimeInterval
 
     /// URLs of every request this session received, in arrival order.
     private(set) var requestedURLs: [URL] = []
     /// URLs of requests cancelled before their mocked response was delivered.
     private(set) var cancelledURLs: [URL] = []
     
-    init() {
+    /// `timeout` is the URLSession's request and resource timeout.
+    init(timeout: TimeInterval = 2) {
+        self.timeout = timeout
         SessionRegistry.shared.register(self, id: id)
     }
     
@@ -71,8 +74,8 @@ actor MockSession {
     nonisolated var urlSession: URLSession {
         let configuration = URLSessionConfiguration.default
         configuration.protocolClasses = [SessionBoundMocking.self, RequestBlocking.self]
-        configuration.timeoutIntervalForRequest = 2
-        configuration.timeoutIntervalForResource = 2
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout
         // Store the UUID in httpAdditionalHeaders which gets copied to requests
         configuration.httpAdditionalHeaders = ["X-Mock-ID": id.uuidString]
         return URLSession(configuration: configuration)
@@ -159,9 +162,12 @@ final class SessionBoundMocking: URLProtocol, @unchecked Sendable {
                 return
             }
 
-            if mock.loadingTime > 0 {
+            if let hold = mock.hold {
                 do {
-                    try await Task.sleep(for: .seconds(mock.loadingTime))
+                    switch hold {
+                    case .untilCancelled: try await MockGate().wait()
+                    case .until(let gate): try await gate.wait()
+                    }
                 } catch {
                     await mockSession.recordCancellation(of: url)
                     return

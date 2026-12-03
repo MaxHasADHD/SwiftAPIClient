@@ -240,11 +240,11 @@ struct PaginationTests {
         }
     }
 
-    /// `retryLimit: 0` must reach each page request, so a rate-limited page
-    /// fails immediately instead of sleeping out the server's `retry-after`
+    /// A route's retry limit of 0 must reach each page request, so a rate-limited
+    /// page fails immediately instead of sleeping out the server's `retry-after`
     /// (Trakt's is 5 minutes). If the limit weren't forwarded, this test would
     /// sit in the retry sleep and trip the time limit.
-    @Test("retryLimit is forwarded to page requests for fail-fast rate limiting", .timeLimit(.minutes(1)))
+    @Test("A route's retry limit is forwarded to page requests for fail-fast rate limiting", .timeLimit(.minutes(1)))
     func retryLimitZeroFailsFastOnRateLimit() async throws {
         let session = MockSession()
         try await mock(session, url: "https://api.example.com/items?page=1", items: [1, 2],
@@ -263,7 +263,8 @@ struct PaginationTests {
             method: .GET,
             apiClient: makeClient(session)
         )
-        let result: PagedFetchResult<Int> = try await route.fetchAllPages(retryLimit: 0)
+        .errorHandler(APIClient.defaultErrorHandler(retryLimit: 0))
+        let result: PagedFetchResult<Int> = try await route.fetchAllPages()
 
         #expect(result.items == [1, 2])
         #expect(result.isComplete == false)
@@ -279,10 +280,15 @@ struct PaginationTests {
 
     @Test("A .stop on page 2 of 30 sends no more pages, cancels the pages in flight and returns what arrived", .timeLimit(.minutes(1)))
     func stopEndsFetchAllPages() async throws {
-        let session = MockSession()
-        try await mockPages(session, count: 30, slowPages: 3...30, replacing: [2: rateLimited(page: 2, retryAfter: 300, loadingTime: 0.5)])
+        let session = MockSession(timeout: 120)
+        let pageTwo = MockGate()
+        try await mockPages(session, count: 30, heldPages: 3...30, replacing: [2: rateLimited(page: 2, retryAfter: 300, hold: .until(pageTwo))])
+        let route = routeStoppingOnLongWaits(session)
 
-        let result: PagedFetchResult<Int> = try await routeStoppingOnLongWaits(session).fetchAllPages()
+        let fetch = Task { () -> PagedFetchResult<Int> in try await route.fetchAllPages() }
+        try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 5, 6] }
+        pageTwo.open()
+        let result = try await fetch.value
 
         #expect(result.items == Set(items(onPage: 1)))
         #expect(result.isComplete == false)
@@ -296,15 +302,19 @@ struct PaginationTests {
 
     @Test("Pages cancelled by a .stop don't reach the error handler", .timeLimit(.minutes(1)))
     func cancelledPagesSkipErrorHandler() async throws {
-        let session = MockSession()
-        try await mockPages(session, count: 30, slowPages: 3...30, replacing: [2: failing(page: 2, httpCode: 500, loadingTime: 0.5)])
+        let session = MockSession(timeout: 120)
+        let pageTwo = MockGate()
+        try await mockPages(session, count: 30, heldPages: 3...30, replacing: [2: failing(page: 2, httpCode: 500, hold: .until(pageTwo))])
         let client = APIClient(
             configuration: APIClient.Configuration(baseURL: baseURL, errorHandler: { _ in .stop }),
             session: session.urlSession
         )
         let route = Route<PagedObject<[Int]>>(path: "items", method: .GET, apiClient: client)
 
-        let result: PagedFetchResult<Int> = try await route.fetchAllPages()
+        let fetch = Task { () -> PagedFetchResult<Int> in try await route.fetchAllPages() }
+        try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 5, 6] }
+        pageTwo.open()
+        let result = try await fetch.value
 
         #expect(result.failedPages.map(\.page) == [2])
         #expect(result.stopError as? APIError == .serverError)
@@ -347,19 +357,25 @@ struct PaginationTests {
 
     @Test("After a .stop the stream sends no more pages and ends with the page's error after the pages it delivered", .timeLimit(.minutes(1)))
     func stopEndsPagedResults() async throws {
-        let session = MockSession()
-        try await mockPages(session, count: 30, slowPages: 3...30, replacing: [2: rateLimited(page: 2, retryAfter: 300, loadingTime: 0.5)])
+        let session = MockSession(timeout: 120)
+        let pageTwo = MockGate()
+        try await mockPages(session, count: 30, heldPages: 3...30, replacing: [2: rateLimited(page: 2, retryAfter: 300, hold: .until(pageTwo))])
+        let route = routeStoppingOnLongWaits(session)
 
-        var received: [[Int]] = []
-        var thrown: (any Error)?
-        do {
-            let stream: AsyncThrowingStream<[Int], Error> = routeStoppingOnLongWaits(session).pagedResults()
-            for try await batch in stream {
-                received.append(batch)
+        let stream = Task { () -> (received: [[Int]], thrown: (any Error)?) in
+            var received: [[Int]] = []
+            do {
+                for try await batch in route.pagedResults() as AsyncThrowingStream<[Int], Error> {
+                    received.append(batch)
+                }
+            } catch {
+                return (received, error)
             }
-        } catch {
-            thrown = error
+            return (received, nil)
         }
+        try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 5, 6] }
+        pageTwo.open()
+        let (received, thrown) = await stream.value
 
         #expect(received == [items(onPage: 1)])
         #expect(retryAfter(thrown) == 300)
@@ -394,14 +410,12 @@ struct PaginationTests {
         Array((page - 1) * 10 ..< page * 10)
     }
 
-    /// Mocks `count` pages of ten items each. Pages in `slowPages` take 1.5 seconds
-    /// to load, short of the mock session's two-second request timeout. A replacement
-    /// that takes half a second answers after the pages sent alongside it have been
-    /// requested, and well before they load.
+    /// Mocks `count` pages of ten items each. Pages in `heldPages` never answer;
+    /// they end only when the client cancels them.
     private func mockPages(
         _ session: MockSession,
         count: Int,
-        slowPages: ClosedRange<Int>? = nil,
+        heldPages: ClosedRange<Int>? = nil,
         replacing replacements: [Int: RequestMocking.MockedResponse] = [:]
     ) async throws {
         for page in 1...count {
@@ -413,24 +427,24 @@ struct PaginationTests {
                 urlString: pageURL(page),
                 result: .success(JSONEncoder().encode(items(onPage: page))),
                 headers: [.contentType, .page(page), .pageCount(count)],
-                loadingTime: slowPages?.contains(page) == true ? 1.5 : 0
+                hold: heldPages?.contains(page) == true ? .untilCancelled : nil
             )
             await session.add(mock: mock)
         }
     }
 
-    private func rateLimited(page: Int, retryAfter: TimeInterval, loadingTime: TimeInterval = 0) throws -> RequestMocking.MockedResponse {
+    private func rateLimited(page: Int, retryAfter: TimeInterval, hold: RequestMocking.Hold? = nil) throws -> RequestMocking.MockedResponse {
         try RequestMocking.MockedResponse(
             urlString: pageURL(page),
             result: .success(Data()),
             httpCode: 429,
             headers: [.retry(retryAfter)],
-            loadingTime: loadingTime
+            hold: hold
         )
     }
 
-    private func failing(page: Int, httpCode: Int, loadingTime: TimeInterval = 0) throws -> RequestMocking.MockedResponse {
-        try RequestMocking.MockedResponse(urlString: pageURL(page), result: .success(Data()), httpCode: httpCode, loadingTime: loadingTime)
+    private func failing(page: Int, httpCode: Int, hold: RequestMocking.Hold? = nil) throws -> RequestMocking.MockedResponse {
+        try RequestMocking.MockedResponse(urlString: pageURL(page), result: .success(Data()), httpCode: httpCode, hold: hold)
     }
 
     private func requestedPages(_ session: MockSession) async -> [Int] {
@@ -457,13 +471,9 @@ struct PaginationTests {
         return after
     }
 
+    /// Polls until `condition` holds. A test that never gets there is ended by its time limit.
     private func waitUntil(_ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
         while await !condition() {
-            guard ContinuousClock.now < deadline else {
-                Issue.record("Condition not met within 5 seconds")
-                return
-            }
             try await Task.sleep(for: .milliseconds(10))
         }
     }
