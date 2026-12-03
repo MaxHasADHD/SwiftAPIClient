@@ -103,7 +103,8 @@ public struct Route<T: Codable & Hashable & Sendable>: Sendable {
         }
     }
 
-    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the route's or client's error handler.
+    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the
+    /// route's or client's error handler.
     @available(*, deprecated, message: "Use errorHandler(APIClient.defaultErrorHandler(retryLimit:)) on the route, or set the retry limit for every request with Configuration(errorHandler:).")
     public func perform(retryLimit: Int) async throws -> T {
         try await errorHandler(APIClient.defaultErrorHandler(retryLimit: retryLimit)).perform()
@@ -308,7 +309,8 @@ extension Route where T: PagedObjectProtocol {
         return PagedFetchResult(items: resultSet, failedPages: failedPages, totalPages: totalPages, stopError: stopError)
     }
 
-    /// Fetches every page with `APIClient.defaultErrorHandler(retryLimit:)` in place of the route's or client's error handler.
+    /// Fetches every page with `APIClient.defaultErrorHandler(retryLimit:)` in place of the
+    /// route's or client's error handler.
     @available(*, deprecated, message: "Use errorHandler(APIClient.defaultErrorHandler(retryLimit:)) on the route, or set the retry limit for every request with Configuration(errorHandler:).")
     public func fetchAllPages<Element>(
         maxConcurrentRequests: Int = 5,
@@ -410,7 +412,8 @@ extension Route where T: PagedObjectProtocol {
         }
     }
 
-    /// Streams every page with `APIClient.defaultErrorHandler(retryLimit:)` in place of the route's or client's error handler.
+    /// Streams every page with `APIClient.defaultErrorHandler(retryLimit:)` in place of the
+    /// route's or client's error handler.
     @available(*, deprecated, message: "Use errorHandler(APIClient.defaultErrorHandler(retryLimit:)) on the route, or set the retry limit for every request with Configuration(errorHandler:).")
     public func pagedResults<Element>(
         maxConcurrentRequests: Int = 5,

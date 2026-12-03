@@ -19,7 +19,7 @@ open class APIClient: @unchecked Sendable {
         public let paginationHeaders: PaginationHeaders
         public let responseHandler: any ResponseHandler
         /// Decides whether a failed request is retried, fails, or stops a paged fetch.
-        /// Defaults to `APIClient.defaultErrorHandler()`, which retries a rate-limited request
+        /// Defaults to `APIClient.defaultErrorHandler()`, which sends a rate-limited request
         /// up to 3 times; pass `APIClient.defaultErrorHandler(retryLimit:)` to set another limit
         /// for every request. A route can replace it with `Route.errorHandler(_:)`.
         public let errorHandler: @Sendable (RequestFailure) -> FailureResponse
@@ -277,7 +277,8 @@ open class APIClient: @unchecked Sendable {
 
     /**
      Downloads the contents of a URL based on the specified URL request. When the request fails, the client's
-     `errorHandler` decides whether to retry it; by default, ``APIError/retry(after:)`` is retried up to 3 times.
+     `errorHandler` decides whether to retry it; by default, a request answered with ``APIError/retry(after:)``
+     is sent up to 3 times.
      Proactively refreshes the token before sending when it is about to expire (authenticated requests only).
 
      - Note: This method can throw any error type defined by your `ResponseHandler`. A 401 on an authenticated request
@@ -289,7 +290,8 @@ open class APIClient: @unchecked Sendable {
         }
     }
 
-    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the client's `errorHandler`.
+    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the
+    /// client's `errorHandler`.
     @available(*, deprecated, message: "Set the retry limit for every request with Configuration(errorHandler: APIClient.defaultErrorHandler(retryLimit:)).")
     public func fetchData(request: URLRequest, retryLimit: Int) async throws -> (Data, URLResponse) {
         try await RequestStopped.unwrapping {
@@ -331,7 +333,8 @@ open class APIClient: @unchecked Sendable {
             } catch {
                 // A cancelled request didn't fail; it isn't the handler's to retry.
                 if Task.isCancelled { throw error }
-                // `session.data(for:)` throws only transport errors (status codes go through `handleResponse`): the default handler fails them, a custom one can decide.
+                // `session.data(for:)` throws only transport errors (status codes go through
+                // `handleResponse`): the default handler fails them, a custom one can decide.
                 try await waitToRetry(
                     RequestFailure(request: currentRequest, response: nil, data: nil, error: error, attempt: attempt),
                     errorHandler: errorHandler
@@ -429,7 +432,8 @@ open class APIClient: @unchecked Sendable {
         }
     }
 
-    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the client's `errorHandler`.
+    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the
+    /// client's `errorHandler`.
     @available(*, deprecated, message: "Set the retry limit for every request with Configuration(errorHandler: APIClient.defaultErrorHandler(retryLimit:)).")
     public func perform<T: Codable & Hashable & Sendable>(request: URLRequest, retryLimit: Int) async throws -> T {
         try await RequestStopped.unwrapping {
