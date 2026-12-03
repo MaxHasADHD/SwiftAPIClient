@@ -60,7 +60,17 @@ public struct EmptyRoute: Sendable {
 
     // MARK: - Perform
 
-    public func perform(retryLimit: Int = 3) async throws {
+    public func perform() async throws {
+        try await send(errorHandler: nil)
+    }
+
+    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the client's `errorHandler`.
+    @available(*, deprecated, message: "Set the retry limit for every request with Configuration(errorHandler: APIClient.defaultErrorHandler(retryLimit:)).")
+    public func perform(retryLimit: Int) async throws {
+        try await send(errorHandler: APIClient.defaultErrorHandler(retryLimit: retryLimit))
+    }
+
+    private func send(errorHandler: (@Sendable (RequestFailure) -> FailureResponse)?) async throws {
         let request = try await apiClient.mutableRequest(
             forPath: path,
             baseURL: baseURL,
@@ -69,6 +79,8 @@ public struct EmptyRoute: Sendable {
             withHTTPMethod: method,
             body: body
         )
-        let _ = try await apiClient.fetchData(request: request, retryLimit: retryLimit)
+        let _ = try await RequestStopped.unwrapping {
+            try await apiClient.fetchData(request: request, errorHandler: errorHandler)
+        }
     }
 }

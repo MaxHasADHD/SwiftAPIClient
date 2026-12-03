@@ -19,23 +19,19 @@ public struct RequestFailure: Sendable {
     public let error: any Error
     /// 1 for the first failure, then one more each time a handler's `.retry` sends the request again.
     public let attempt: Int
-    /// The `retryLimit` the request was performed with.
-    public let retryLimit: Int
 
     public init(
         request: URLRequest,
         response: HTTPURLResponse?,
         data: Data?,
         error: any Error,
-        attempt: Int,
-        retryLimit: Int
+        attempt: Int
     ) {
         self.request = request
         self.response = response
         self.data = data
         self.error = error
         self.attempt = attempt
-        self.retryLimit = retryLimit
     }
 }
 
@@ -43,7 +39,8 @@ public struct RequestFailure: Sendable {
 public enum FailureResponse: Sendable, Equatable {
     /// Send the request again after waiting this many seconds.
     case retry(after: TimeInterval)
-    /// Give up on this request and throw its error. A paged fetch carries on with its other pages.
+    /// Give up on this request and throw its error. `fetchAllPages` records the page as failed
+    /// and carries on with the other pages; `pagedResults` ends with this error.
     case fail
     /// Give up on this request and throw its error. A paged fetch also stops: it sends no more
     /// pages, cancels the ones in flight, and ends with this error.

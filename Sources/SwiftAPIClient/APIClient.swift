@@ -19,8 +19,9 @@ open class APIClient: @unchecked Sendable {
         public let paginationHeaders: PaginationHeaders
         public let responseHandler: any ResponseHandler
         /// Decides whether a failed request is retried, fails, or stops a paged fetch.
-        /// Defaults to `APIClient.defaultErrorResponse(to:)`. A route can replace it for
-        /// one request with `Route.errorHandler(_:)`.
+        /// Defaults to `APIClient.defaultErrorHandler()`, which retries a rate-limited request
+        /// up to 3 times; pass `APIClient.defaultErrorHandler(retryLimit:)` to set another limit
+        /// for every request. A route can replace it with `Route.errorHandler(_:)`.
         public let errorHandler: @Sendable (RequestFailure) -> FailureResponse
         public let dateDecodingStrategy: JSONDecoder.DateDecodingStrategy
 
@@ -40,7 +41,7 @@ open class APIClient: @unchecked Sendable {
             additionalHeaders: [String: String] = [:],
             paginationHeaders: PaginationHeaders = .default,
             responseHandler: any ResponseHandler = DefaultResponseHandler(),
-            errorHandler: @escaping @Sendable (RequestFailure) -> FailureResponse = APIClient.defaultErrorResponse(to:),
+            errorHandler: @escaping @Sendable (RequestFailure) -> FailureResponse = APIClient.defaultErrorHandler(),
             dateDecodingStrategy: JSONDecoder.DateDecodingStrategy = .custom(customDateDecodingStrategy),
             tokenRefreshHandler: (any TokenRefreshHandler)? = nil,
             tokenRefreshThreshold: TimeInterval = 300
@@ -254,15 +255,17 @@ open class APIClient: @unchecked Sendable {
         Self.logger.error("HTTP \(status, privacy: .public) \(path, privacy: .public): \(body, privacy: .public)")
     }
 
-    /// Waits out an ``APIError/retry(after:)`` plus 0–30 seconds of jitter while
-    /// `failure.attempt` is below `failure.retryLimit`, and fails every other error.
-    /// The jitter keeps concurrent requests that were all rate limited at once from
-    /// retrying at the same moment.
-    public static func defaultErrorResponse(to failure: RequestFailure) -> FailureResponse {
-        guard case .retry(let retryDelay) = failure.error as? APIError,
-              failure.attempt < failure.retryLimit
-        else { return .fail }
-        return .retry(after: retryDelay + TimeInterval.random(in: 0...30))
+    /// Makes the library's error handler: it waits out an ``APIError/retry(after:)`` plus
+    /// 0–30 seconds of jitter while `failure.attempt` is below `retryLimit`, and fails every
+    /// other error. The jitter keeps concurrent requests that were all rate limited at once
+    /// from retrying at the same moment.
+    public static func defaultErrorHandler(retryLimit: Int = 3) -> @Sendable (RequestFailure) -> FailureResponse {
+        { failure in
+            guard case .retry(let retryDelay) = failure.error as? APIError,
+                  failure.attempt < retryLimit
+            else { return .fail }
+            return .retry(after: retryDelay + TimeInterval.random(in: 0...30))
+        }
     }
 
     /// Runs the client's `Configuration.errorHandler`.
@@ -274,22 +277,29 @@ open class APIClient: @unchecked Sendable {
 
     /**
      Downloads the contents of a URL based on the specified URL request. When the request fails, the client's
-     `errorHandler` decides whether to retry it; by default, ``APIError/retry(after:)`` is retried up to the specified `retryLimit`.
+     `errorHandler` decides whether to retry it; by default, ``APIError/retry(after:)`` is retried up to 3 times.
      Proactively refreshes the token before sending when it is about to expire (authenticated requests only).
 
      - Note: This method can throw any error type defined by your `ResponseHandler`. A 401 on an authenticated request
              refreshes the token and resends before the failure reaches the error handler.
      */
-    public func fetchData(request: URLRequest, retryLimit: Int = 3) async throws -> (Data, URLResponse) {
+    public func fetchData(request: URLRequest) async throws -> (Data, URLResponse) {
         try await RequestStopped.unwrapping {
-            try await fetchData(request: request, retryLimit: retryLimit, errorHandler: nil)
+            try await fetchData(request: request, errorHandler: nil)
+        }
+    }
+
+    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the client's `errorHandler`.
+    @available(*, deprecated, message: "Set the retry limit for every request with Configuration(errorHandler: APIClient.defaultErrorHandler(retryLimit:)).")
+    public func fetchData(request: URLRequest, retryLimit: Int) async throws -> (Data, URLResponse) {
+        try await RequestStopped.unwrapping {
+            try await fetchData(request: request, errorHandler: Self.defaultErrorHandler(retryLimit: retryLimit))
         }
     }
 
     /// Throws `RequestStopped` when the error handler answers `.stop`.
     func fetchData(
         request: URLRequest,
-        retryLimit: Int,
         errorHandler: (@Sendable (RequestFailure) -> FailureResponse)?
     ) async throws -> (Data, URLResponse) {
         let errorHandler = errorHandler ?? errorResponse(to:)
@@ -321,8 +331,9 @@ open class APIClient: @unchecked Sendable {
             } catch {
                 // A cancelled request didn't fail; it isn't the handler's to retry.
                 if Task.isCancelled { throw error }
+                // `session.data(for:)` throws only transport errors (status codes go through `handleResponse`): the default handler fails them, a custom one can decide.
                 try await waitToRetry(
-                    RequestFailure(request: currentRequest, response: nil, data: nil, error: error, attempt: attempt, retryLimit: retryLimit),
+                    RequestFailure(request: currentRequest, response: nil, data: nil, error: error, attempt: attempt),
                     errorHandler: errorHandler
                 )
                 attempt += 1
@@ -382,8 +393,7 @@ open class APIClient: @unchecked Sendable {
                         response: response as? HTTPURLResponse,
                         data: data,
                         error: error,
-                        attempt: attempt,
-                        retryLimit: retryLimit
+                        attempt: attempt
                     ),
                     errorHandler: errorHandler
                 )
@@ -413,19 +423,26 @@ open class APIClient: @unchecked Sendable {
      Downloads the contents of a URL based on the specified URL request, and decodes the data into an API object.
      Token refresh (proactive and 401-triggered) is handled by `fetchData`.
      */
-    public func perform<T: Codable & Hashable & Sendable>(request: URLRequest, retryLimit: Int = 3) async throws -> T {
+    public func perform<T: Codable & Hashable & Sendable>(request: URLRequest) async throws -> T {
         try await RequestStopped.unwrapping {
-            try await perform(request: request, retryLimit: retryLimit, errorHandler: nil)
+            try await perform(request: request, errorHandler: nil)
+        }
+    }
+
+    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the client's `errorHandler`.
+    @available(*, deprecated, message: "Set the retry limit for every request with Configuration(errorHandler: APIClient.defaultErrorHandler(retryLimit:)).")
+    public func perform<T: Codable & Hashable & Sendable>(request: URLRequest, retryLimit: Int) async throws -> T {
+        try await RequestStopped.unwrapping {
+            try await perform(request: request, errorHandler: Self.defaultErrorHandler(retryLimit: retryLimit))
         }
     }
 
     /// Throws `RequestStopped` when the error handler answers `.stop`.
     func perform<T: Codable & Hashable & Sendable>(
         request: URLRequest,
-        retryLimit: Int,
         errorHandler: (@Sendable (RequestFailure) -> FailureResponse)?
     ) async throws -> T {
-        let (data, response) = try await fetchData(request: request, retryLimit: retryLimit, errorHandler: errorHandler)
+        let (data, response) = try await fetchData(request: request, errorHandler: errorHandler)
         return try decodeObject(from: data, response: response)
     }
 

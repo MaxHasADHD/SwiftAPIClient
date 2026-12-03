@@ -18,8 +18,9 @@ struct FailureHandlingTests {
 
     @Test("The default handler waits out a Retry-After, plus up to 30 seconds of jitter, while attempts remain")
     func defaultRetriesWhileAttemptsRemain() {
+        let handler = APIClient.defaultErrorHandler(retryLimit: 3)
         for attempt in 1...2 {
-            let response = APIClient.defaultErrorResponse(to: failure(APIError.retry(after: 10), attempt: attempt, retryLimit: 3))
+            let response = handler(failure(APIError.retry(after: 10), attempt: attempt))
             guard case .retry(let delay) = response else {
                 Issue.record("Expected .retry on attempt \(attempt), got \(response)")
                 continue
@@ -30,27 +31,40 @@ struct FailureHandlingTests {
 
     @Test("The default handler fails once the retry limit is reached", arguments: [(3, 3), (1, 1), (1, 0)])
     func defaultFailsAtRetryLimit(attempt: Int, retryLimit: Int) {
-        let response = APIClient.defaultErrorResponse(to: failure(APIError.retry(after: 10), attempt: attempt, retryLimit: retryLimit))
+        let response = APIClient.defaultErrorHandler(retryLimit: retryLimit)(failure(APIError.retry(after: 10), attempt: attempt))
         #expect(response == .fail)
+    }
+
+    @Test("The default handler's retry limit is 3 unless given another")
+    func defaultRetryLimitIsThree() {
+        let handler = APIClient.defaultErrorHandler()
+
+        guard case .retry = handler(failure(APIError.retry(after: 10), attempt: 2)) else {
+            Issue.record("Expected .retry on attempt 2")
+            return
+        }
+        #expect(handler(failure(APIError.retry(after: 10), attempt: 3)) == .fail)
     }
 
     @Test("The default handler fails every error other than a Retry-After")
     func defaultFailsOtherErrors() {
+        let handler = APIClient.defaultErrorHandler()
         let errors: [any Error] = [APIError.serverError, APIError.notFound, URLError(.notConnectedToInternet), TestError(message: "custom")]
         for error in errors {
-            #expect(APIClient.defaultErrorResponse(to: failure(error)) == .fail)
+            #expect(handler(failure(error)) == .fail)
         }
     }
 
-    @Test("errorResponse(to:) falls back to the default handler")
+    @Test("errorResponse(to:) falls back to the default handler, with a retry limit of 3")
     func errorResponseFallsBackToDefault() {
         let client = APIClient(configuration: APIClient.Configuration(baseURL: baseURL))
 
         #expect(client.errorResponse(to: failure(APIError.serverError)) == .fail)
-        guard case .retry = client.errorResponse(to: failure(APIError.retry(after: 10))) else {
+        guard case .retry = client.errorResponse(to: failure(APIError.retry(after: 10), attempt: 2)) else {
             Issue.record("Expected the default .retry for a Retry-After")
             return
         }
+        #expect(client.errorResponse(to: failure(APIError.retry(after: 10), attempt: 3)) == .fail)
     }
 
     @Test("errorResponse(to:) runs the client's handler")
@@ -118,7 +132,6 @@ struct FailureHandlingTests {
         #expect(failure.data == body)
         #expect(failure.error as? APIError == .retry(after: 300))
         #expect(failure.attempt == 1)
-        #expect(failure.retryLimit == 3)
     }
 
     @Test("A transport failure reaches the handler without a response")
@@ -199,14 +212,13 @@ struct FailureHandlingTests {
         try RequestMocking.MockedResponse(urlString: userURL, result: .success(Data()), httpCode: 429, headers: [.retry(retryAfter)])
     }
 
-    private func failure(_ error: any Error, attempt: Int = 1, retryLimit: Int = 3) -> RequestFailure {
+    private func failure(_ error: any Error, attempt: Int = 1) -> RequestFailure {
         RequestFailure(
             request: URLRequest(url: URL(string: userURL)!),
             response: nil,
             data: nil,
             error: error,
-            attempt: attempt,
-            retryLimit: retryLimit
+            attempt: attempt
         )
     }
 }

@@ -87,8 +87,8 @@ public struct Route<T: Codable & Hashable & Sendable>: Sendable {
     // MARK: - Failure handling
 
     /// Replaces the client's `errorHandler` for this request, and for every page of a paged fetch.
-    /// To adjust the client's decision rather than replace it, call `APIClient.errorResponse(to:)`
-    /// from the handler.
+    /// Pass `APIClient.defaultErrorHandler(retryLimit:)` to change only the retry limit. To adjust
+    /// the client's decision rather than replace it, call `APIClient.errorResponse(to:)` from the handler.
     public func errorHandler(_ handler: @escaping @Sendable (RequestFailure) -> FailureResponse) -> Self {
         var copy = self
         copy.errorHandler = handler
@@ -97,16 +97,22 @@ public struct Route<T: Codable & Hashable & Sendable>: Sendable {
 
     // MARK: - Perform
 
-    public func perform(retryLimit: Int = 3) async throws -> T {
+    public func perform() async throws -> T {
         try await RequestStopped.unwrapping {
-            try await send(retryLimit: retryLimit)
+            try await send()
         }
     }
 
+    /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the route's or client's error handler.
+    @available(*, deprecated, message: "Use errorHandler(APIClient.defaultErrorHandler(retryLimit:)) on the route, or set the retry limit for every request with Configuration(errorHandler:).")
+    public func perform(retryLimit: Int) async throws -> T {
+        try await errorHandler(APIClient.defaultErrorHandler(retryLimit: retryLimit)).perform()
+    }
+
     /// Throws `RequestStopped` when the error handler answers `.stop`.
-    private func send(retryLimit: Int) async throws -> T {
+    private func send() async throws -> T {
         let request = try await createRequest()
-        return try await apiClient.perform(request: request, retryLimit: retryLimit, errorHandler: errorHandler)
+        return try await apiClient.perform(request: request, errorHandler: errorHandler)
     }
 
     private func createRequest() async throws -> URLRequest {
@@ -194,21 +200,17 @@ extension Route where T: PagedObjectProtocol {
     ///   are sent and the pages in flight are cancelled. The pages that arrived
     ///   are returned, with the page's error in `PagedFetchResult.stopError`.
     ///
-    /// `retryLimit` is forwarded to every page request. Pass `0` to fail fast
-    /// instead of honoring `retry-after` waits — useful against APIs with long
-    /// rate-limit cooldowns (e.g. Trakt's 5 minutes) where waiting inline is
-    /// worse than surfacing the failure.
+    /// Every page request uses the route's `errorHandler`, or the client's.
     ///
     /// Uses `itemCount` / `limit` from response headers when available to compute
     /// the true page count (defends against servers downgrading the requested
     /// page size). Falls back to `pageCount` when those headers aren't present.
     public func fetchAllPages<Element>(
-        maxConcurrentRequests preferredMaxConcurrentRequests: Int = 5,
-        retryLimit: Int = 3
+        maxConcurrentRequests preferredMaxConcurrentRequests: Int = 5
     ) async throws -> PagedFetchResult<Element> where T.Type == PagedObject<[Element]>.Type {
         // Fetch first page. A failure here propagates: with zero pages fetched
         // there is no partial result worth returning.
-        let firstPage = try await self.page(1).perform(retryLimit: retryLimit)
+        let firstPage = try await self.page(1).perform()
         var resultSet = Set<Element>(firstPage.object)
 
         let totalPages = Self.effectivePageCount(from: firstPage)
@@ -242,7 +244,7 @@ extension Route where T: PagedObjectProtocol {
             func addFetchTask(forPage index: Int) {
                 group.addTask {
                     do {
-                        return (index, .success(try await self.page(index).send(retryLimit: retryLimit).object), false)
+                        return (index, .success(try await self.page(index).send().object), false)
                     } catch {
                         return (index, .failure(error), Task.isCancelled)
                     }
@@ -293,7 +295,7 @@ extension Route where T: PagedObjectProtocol {
             var probePage = totalPages + 1
             let maxProbePages = 10
             for _ in 0..<maxProbePages {
-                guard let next = try? await self.page(probePage).perform(retryLimit: retryLimit) else { break }
+                guard let next = try? await self.page(probePage).perform() else { break }
                 if next.object.isEmpty { break }
                 let before = resultSet.count
                 resultSet.formUnion(next.object)
@@ -306,22 +308,31 @@ extension Route where T: PagedObjectProtocol {
         return PagedFetchResult(items: resultSet, failedPages: failedPages, totalPages: totalPages, stopError: stopError)
     }
 
+    /// Fetches every page with `APIClient.defaultErrorHandler(retryLimit:)` in place of the route's or client's error handler.
+    @available(*, deprecated, message: "Use errorHandler(APIClient.defaultErrorHandler(retryLimit:)) on the route, or set the retry limit for every request with Configuration(errorHandler:).")
+    public func fetchAllPages<Element>(
+        maxConcurrentRequests: Int = 5,
+        retryLimit: Int
+    ) async throws -> PagedFetchResult<Element> where T.Type == PagedObject<[Element]>.Type {
+        try await errorHandler(APIClient.defaultErrorHandler(retryLimit: retryLimit))
+            .fetchAllPages(maxConcurrentRequests: maxConcurrentRequests)
+    }
+
     /// Stream paged results one at a time.
     ///
-    /// `retryLimit` is forwarded to every page request — pass `0` to fail fast
-    /// instead of honoring `retry-after` waits.
+    /// Every page request uses the route's `errorHandler`, or the client's. A page that
+    /// fails ends the stream with its error.
     ///
     /// If the error handler answers `.stop` for a page, no more pages are sent,
     /// and the stream ends with that page's error.
     public func pagedResults<Element>(
-        maxConcurrentRequests preferredMaxConcurrentRequests: Int = 5,
-        retryLimit: Int = 3
+        maxConcurrentRequests preferredMaxConcurrentRequests: Int = 5
     ) -> AsyncThrowingStream<[Element], Error> where T.Type == PagedObject<[Element]>.Type {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     // Fetch first page
-                    let firstPage = try await self.page(1).perform(retryLimit: retryLimit)
+                    let firstPage = try await self.page(1).perform()
                     continuation.yield(firstPage.object)
 
                     let totalPages = Self.effectivePageCount(from: firstPage)
@@ -343,7 +354,7 @@ extension Route where T: PagedObjectProtocol {
 
                             group.addTask {
                                 do {
-                                    let pageResult = try await self.page(pageIndex).send(retryLimit: retryLimit).object
+                                    let pageResult = try await self.page(pageIndex).send().object
                                     await semaphore.release()
                                     return (pageIndex, pageResult)
                                 } catch let stopped as RequestStopped {
@@ -393,5 +404,15 @@ extension Route where T: PagedObjectProtocol {
                 task.cancel()
             }
         }
+    }
+
+    /// Streams every page with `APIClient.defaultErrorHandler(retryLimit:)` in place of the route's or client's error handler.
+    @available(*, deprecated, message: "Use errorHandler(APIClient.defaultErrorHandler(retryLimit:)) on the route, or set the retry limit for every request with Configuration(errorHandler:).")
+    public func pagedResults<Element>(
+        maxConcurrentRequests: Int = 5,
+        retryLimit: Int
+    ) -> AsyncThrowingStream<[Element], Error> where T.Type == PagedObject<[Element]>.Type {
+        errorHandler(APIClient.defaultErrorHandler(retryLimit: retryLimit))
+            .pagedResults(maxConcurrentRequests: maxConcurrentRequests)
     }
 }

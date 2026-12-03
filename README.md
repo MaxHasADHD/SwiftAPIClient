@@ -391,8 +391,10 @@ if let stopError = result.stopError {
 }
 
 // Against APIs with long rate-limit cooldowns (Trakt waits 5 minutes),
-// pass retryLimit: 0 to fail fast instead of sleeping out the cooldown.
-let fastFail = try await client.listUsers().limit(100).fetchAllPages(retryLimit: 0)
+// turn retries off to fail fast instead of sleeping out the cooldown.
+let fastFail = try await client.listUsers().limit(100)
+    .errorHandler(APIClient.defaultErrorHandler(retryLimit: 0))
+    .fetchAllPages()
 
 // Streamed page-by-page
 for try await batch in client.listUsers().limit(100).pagedResults() {
@@ -435,35 +437,51 @@ Headers your server doesn't send will simply produce `nil` on the corresponding 
 
 ## Automatic Retry
 
-The library automatically handles rate limiting (429) responses with `retry-after` headers:
+The library automatically handles rate limiting (429) responses with `retry-after` headers. By default a rate-limited request is sent up to 3 times:
 
 ```swift
-// Automatically retries up to 3 times (default)
 let user: User = try await client.perform(request: request)
-
-// Custom retry limit
-let user: User = try await client.perform(request: request, retryLimit: 5)
 ```
+
+The retry limit is a setting of the default error handler (see below). Set it for every request when you create the client:
+
+```swift
+let configuration = APIClient.Configuration(
+    baseURL: baseURL,
+    errorHandler: APIClient.defaultErrorHandler(retryLimit: 5)
+)
+```
+
+Or for one route:
+
+```swift
+let user = try await client.getUser(id: "123")
+    .errorHandler(APIClient.defaultErrorHandler(retryLimit: 0))
+    .perform()
+```
+
+The `retryLimit:` parameters of `perform`, `fetchData`, `fetchAllPages`, `pagedResults` and `EmptyRoute.perform` are deprecated. They still work: that call uses `APIClient.defaultErrorHandler(retryLimit:)` with the given limit, in place of the route's or client's error handler.
 
 ### Deciding what happens to a failed request
 
 Every failed request, whether the server answered with an error or no response arrived at all, goes to an error handler. It answers with a `FailureResponse`:
 
 - `.retry(after:)`: send the request again after that many seconds.
-- `.fail`: throw the request's error. A paged fetch carries on with its other pages.
+- `.fail`: throw the request's error. `fetchAllPages` records the page as failed and carries on with the other pages; `pagedResults` ends with the error.
 - `.stop`: throw the request's error. A paged fetch also stops sending pages (see [Pagination](#pagination)).
 
-The handler receives a `RequestFailure`: the request, the `HTTPURLResponse` (`nil` when none arrived), the response body, the error your `ResponseHandler` threw, the attempt number and the `retryLimit`. The default, `APIClient.defaultErrorResponse(to:)`, is the automatic retry described above. A 401 on an authenticated request refreshes the token first; the handler sees it only if that doesn't help.
+The handler receives a `RequestFailure`: the request, the `HTTPURLResponse` (`nil` when none arrived), the response body, the error your `ResponseHandler` threw, and the attempt number. The default, `APIClient.defaultErrorHandler(retryLimit:)`, is the automatic retry described above. A 401 on an authenticated request refreshes the token first; the handler sees it only if that doesn't help.
 
 Set a handler for the whole client:
 
 ```swift
+let defaultHandler = APIClient.defaultErrorHandler()
 let configuration = APIClient.Configuration(
     baseURL: baseURL,
     errorHandler: { failure in
         // Rather than sit out a long rate limit, fail and let the app try again later.
         if case .retry(let after) = failure.error as? APIError, after > 60 { return .fail }
-        return APIClient.defaultErrorResponse(to: failure)
+        return defaultHandler(failure)
     }
 )
 ```
