@@ -274,4 +274,161 @@ struct PaginationTests {
             Issue.record("Expected APIError.retry(after: 300), got \(String(describing: result.failedPages.first?.error))")
         }
     }
+
+    // MARK: - Stopping a paged fetch
+
+    @Test("A .stop on page 2 of 30 sends no more pages, cancels the pages in flight and returns what arrived", .timeLimit(.minutes(1)))
+    func stopEndsFetchAllPages() async throws {
+        let session = MockSession()
+        try await mockPages(session, count: 30, slowPages: 3...30, replacing: [2: rateLimited(page: 2, retryAfter: 300)])
+
+        let result: PagedFetchResult<Int> = try await routeStoppingOnLongWaits(session).fetchAllPages()
+
+        #expect(result.items == Set(items(onPage: 1)))
+        #expect(result.isComplete == false)
+        #expect(result.totalPages == 30)
+        #expect(result.failedPages.map(\.page) == [2])
+        #expect(retryAfter(result.failedPages.first?.error) == 300)
+        #expect(retryAfter(result.stopError) == 300)
+        // Pages 3–6 are queued alongside page 2, but any of them may be
+        // cancelled before its request is sent.
+        try await waitUntil {
+            await cancelledPages(session) == requestedPages(session).filter { $0 >= 3 }
+        }
+        let requested = await requestedPages(session)
+        #expect(requested.starts(with: [1, 2]))
+        #expect(requested.allSatisfy { $0 <= 6 })
+    }
+
+    @Test("A .fail on a middle page is recorded and the other pages are still fetched", .timeLimit(.minutes(1)))
+    func failOnMiddlePageContinues() async throws {
+        let session = MockSession()
+        try await mockPages(session, count: 10, replacing: [5: rateLimited(page: 5, retryAfter: 300)])
+        let route = route(session).errorHandler { _ in .fail }
+
+        let result: PagedFetchResult<Int> = try await route.fetchAllPages()
+
+        #expect(await requestedPages(session) == Array(1...10))
+        #expect(result.items == Set((1...10).filter { $0 != 5 }.flatMap(items(onPage:))))
+        #expect(result.failedPages.map(\.page) == [5])
+        #expect(result.stopError == nil)
+        #expect(result.isComplete == false)
+    }
+
+    @Test("A .stop on the first page throws that page's error")
+    func stopOnFirstPageThrows() async throws {
+        let session = MockSession()
+        try await mockPages(session, count: 30, replacing: [1: failing(page: 1, httpCode: 500)])
+        let client = APIClient(
+            configuration: APIClient.Configuration(baseURL: baseURL, errorHandler: { _ in .stop }),
+            session: session.urlSession
+        )
+        let route = Route<PagedObject<[Int]>>(path: "items", method: .GET, apiClient: client)
+
+        await #expect(throws: APIError.serverError) {
+            let _: PagedFetchResult<Int> = try await route.fetchAllPages()
+        }
+        await #expect(throws: APIError.serverError) {
+            for try await _ in route.pagedResults() as AsyncThrowingStream<[Int], Error> {}
+        }
+        #expect(await requestedPages(session) == [1, 1])
+    }
+
+    // MARK: - Paged mocks
+
+    private func route(_ session: MockSession) -> Route<PagedObject<[Int]>> {
+        Route(path: "items", method: .GET, apiClient: makeClient(session))
+    }
+
+    /// Follows the client's decisions, except that it gives up on the whole
+    /// fetch rather than wait out a Retry-After longer than a minute.
+    private func routeStoppingOnLongWaits(_ session: MockSession) -> Route<PagedObject<[Int]>> {
+        let client = makeClient(session)
+        return Route<PagedObject<[Int]>>(path: "items", method: .GET, apiClient: client)
+            .errorHandler { failure in
+                switch client.errorResponse(to: failure) {
+                case .retry(let delay) where delay > 60: .stop
+                case let response: response
+                }
+            }
+    }
+
+    private func pageURL(_ page: Int) -> String {
+        "https://api.example.com/items?page=\(page)"
+    }
+
+    private func items(onPage page: Int) -> [Int] {
+        Array((page - 1) * 10 ..< page * 10)
+    }
+
+    /// Mocks `count` pages of ten items each. Pages in `slowPages` take a
+    /// second to load, short of the mock session's two-second request timeout.
+    private func mockPages(
+        _ session: MockSession,
+        count: Int,
+        slowPages: ClosedRange<Int>? = nil,
+        replacing replacements: [Int: RequestMocking.MockedResponse] = [:]
+    ) async throws {
+        for page in 1...count {
+            if let replacement = replacements[page] {
+                await session.add(mock: replacement)
+                continue
+            }
+            let mock = try RequestMocking.MockedResponse(
+                urlString: pageURL(page),
+                result: .success(JSONEncoder().encode(items(onPage: page))),
+                headers: [.contentType, .page(page), .pageCount(count)],
+                loadingTime: slowPages?.contains(page) == true ? 1 : 0
+            )
+            await session.add(mock: mock)
+        }
+    }
+
+    private func rateLimited(page: Int, retryAfter: TimeInterval) throws -> RequestMocking.MockedResponse {
+        try RequestMocking.MockedResponse(
+            urlString: pageURL(page),
+            result: .success(Data()),
+            httpCode: 429,
+            headers: [.retry(retryAfter)]
+        )
+    }
+
+    private func failing(page: Int, httpCode: Int) throws -> RequestMocking.MockedResponse {
+        try RequestMocking.MockedResponse(urlString: pageURL(page), result: .success(Data()), httpCode: httpCode)
+    }
+
+    private func requestedPages(_ session: MockSession) async -> [Int] {
+        pageNumbers(of: await session.requestedURLs)
+    }
+
+    private func cancelledPages(_ session: MockSession) async -> [Int] {
+        pageNumbers(of: await session.cancelledURLs)
+    }
+
+    private func pageNumbers(of urls: [URL]) -> [Int] {
+        urls.compactMap { url in
+            URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?
+                .first { $0.name == "page" }?
+                .value
+                .flatMap(Int.init)
+        }
+        .sorted()
+    }
+
+    private func retryAfter(_ error: (any Error)?) -> TimeInterval? {
+        guard case .retry(let after)? = error as? APIError else { return nil }
+        return after
+    }
+
+    private func waitUntil(_ condition: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await !condition() {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("Condition not met within 5 seconds")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
 }

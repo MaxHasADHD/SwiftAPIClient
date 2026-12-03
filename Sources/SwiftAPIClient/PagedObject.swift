@@ -95,14 +95,19 @@ public struct PagedFetchResult<Element: Hashable & Sendable>: Sendable {
     public let failedPages: [PageFailure]
     /// The total number of pages the fetch attempted, as reported by the server.
     public let totalPages: Int
+    /// The error of the page whose error handler answered `.stop`. The fetch sent no
+    /// pages after it and cancelled the ones in flight, so pages missing from `items`
+    /// may not be in `failedPages`.
+    public let stopError: (any Error)?
 
     /// True when every page was fetched successfully.
-    public var isComplete: Bool { failedPages.isEmpty }
+    public var isComplete: Bool { failedPages.isEmpty && stopError == nil }
 
-    public init(items: Set<Element>, failedPages: [PageFailure], totalPages: Int) {
+    public init(items: Set<Element>, failedPages: [PageFailure], totalPages: Int, stopError: (any Error)? = nil) {
         self.items = items
         self.failedPages = failedPages
         self.totalPages = totalPages
+        self.stopError = stopError
     }
 }
 

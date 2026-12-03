@@ -189,6 +189,9 @@ extension Route where T: PagedObjectProtocol {
     ///   the failure is reported in `PagedFetchResult.failedPages` alongside
     ///   the partial `items`, so callers can tell 15-of-20 pages apart from a
     ///   complete result (check `isComplete`).
+    /// - If the error handler answers `.stop` for a later page, no more pages
+    ///   are sent and the pages in flight are cancelled. The pages that arrived
+    ///   are returned, with the page's error in `PagedFetchResult.stopError`.
     ///
     /// `retryLimit` is forwarded to every page request. Pass `0` to fail fast
     /// instead of honoring `retry-after` waits — useful against APIs with long
@@ -215,10 +218,11 @@ extension Route where T: PagedObjectProtocol {
         }
 
         var failedPages: [PagedFetchResult<Element>.PageFailure] = []
+        var stopError: (any Error)?
 
-        (resultSet, failedPages) = await withTaskGroup(
-            of: (page: Int, outcome: Result<[Element], any Error>).self,
-            returning: (Set<Element>, [PagedFetchResult<Element>.PageFailure]).self
+        (resultSet, failedPages, stopError) = await withTaskGroup(
+            of: (page: Int, outcome: Result<[Element], any Error>, wasCancelled: Bool).self,
+            returning: (Set<Element>, [PagedFetchResult<Element>.PageFailure], (any Error)?).self
         ) { group in
             let maxConcurrentRequests = min(totalPages - 1, preferredMaxConcurrentRequests)
             let pages = 2...totalPages
@@ -232,13 +236,14 @@ extension Route where T: PagedObjectProtocol {
             var indexIterator = indexStream.makeAsyncIterator()
             var results = resultSet
             var failures: [PagedFetchResult<Element>.PageFailure] = []
+            var stopError: (any Error)?
 
             func addFetchTask(forPage index: Int) {
                 group.addTask {
                     do {
-                        return (index, .success(try await self.page(index).perform(retryLimit: retryLimit).object))
+                        return (index, .success(try await self.page(index).send(retryLimit: retryLimit).object), false)
                     } catch {
-                        return (index, .failure(error))
+                        return (index, .failure(error), Task.isCancelled)
                     }
                 }
             }
@@ -251,19 +256,28 @@ extension Route where T: PagedObjectProtocol {
             }
 
             // Continue adding new tasks as others finish
-            while let (page, outcome) = await group.next() {
+            while let (page, outcome, wasCancelled) = await group.next() {
                 switch outcome {
                 case .success(let items):
                     results.formUnion(items)
+                case .failure(let stopped as RequestStopped):
+                    failures.append(.init(page: page, error: stopped.error))
+                    if stopError == nil {
+                        stopError = stopped.error
+                        group.cancelAll()
+                    }
                 case .failure(let error):
-                    failures.append(.init(page: page, error: error))
+                    // Pages cancelled by the stop didn't fail; `stopError` already marks the result incomplete.
+                    if stopError == nil || !wasCancelled {
+                        failures.append(.init(page: page, error: error))
+                    }
                 }
-                if let index = await indexIterator.next() {
+                if stopError == nil, let index = await indexIterator.next() {
                     addFetchTask(forPage: index)
                 }
             }
 
-            return (results, failures)
+            return (results, failures, stopError)
         }
 
         failedPages.sort { $0.page < $1.page }
@@ -288,7 +302,7 @@ extension Route where T: PagedObjectProtocol {
             }
         }
 
-        return PagedFetchResult(items: resultSet, failedPages: failedPages, totalPages: totalPages)
+        return PagedFetchResult(items: resultSet, failedPages: failedPages, totalPages: totalPages, stopError: stopError)
     }
 
     /// Stream paged results one at a time.
