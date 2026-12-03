@@ -47,14 +47,12 @@ struct RetryLimitTests {
         #expect(await requests(to: entryPoint.failingURL, in: session) == 1)
     }
 
-    @Test("A route's default handler with its own retry limit overrides the client's", .timeLimit(.minutes(1)), arguments: [EntryPoint.routePerform, .fetchAllPages, .pagedResults])
+    @Test("A route's default handler with its own retry limit overrides the client's", .timeLimit(.minutes(1)), arguments: [EntryPoint.routePerform, .emptyRoutePerform, .fetchAllPages, .pagedResults])
     func routeRetryLimitOverridesClient(_ entryPoint: EntryPoint) async throws {
         let session = try await rateLimitedSession()
         let client = makeClient(session)
 
-        let error = await send(through: entryPoint, client: client) { route in
-            route.errorHandler(APIClient.defaultErrorHandler(retryLimit: 0))
-        }
+        let error = await send(through: entryPoint, client: client, routeErrorHandler: APIClient.defaultErrorHandler(retryLimit: 0))
 
         #expect(error as? APIError == .retry(after: 300))
         #expect(await requests(to: entryPoint.failingURL, in: session) == 1)
@@ -130,13 +128,18 @@ struct RetryLimitTests {
     }
 
     /// Sends a request through `entryPoint` and returns the error it failed with: the thrown
-    /// error, or for `fetchAllPages` the failed page's.
+    /// error, or for `fetchAllPages` the failed page's. `routeErrorHandler` is set on the route,
+    /// for the entry points that have one.
     private func send(
         through entryPoint: EntryPoint,
         client: APIClient,
-        configure: (Route<PagedObject<[Int]>>) -> Route<PagedObject<[Int]>> = { $0 }
+        routeErrorHandler: (@Sendable (RequestFailure) -> FailureResponse)? = nil
     ) async -> (any Error)? {
-        let pagedRoute = configure(Route<PagedObject<[Int]>>(path: "items", method: .GET, apiClient: client))
+        func configured<SomeRoute: RequestRoute>(_ route: SomeRoute) -> SomeRoute {
+            guard let routeErrorHandler else { return route }
+            return route.errorHandler(routeErrorHandler)
+        }
+        let pagedRoute = configured(Route<PagedObject<[Int]>>(path: "items", method: .GET, apiClient: client))
         do {
             switch entryPoint {
             case .fetchData:
@@ -144,10 +147,9 @@ struct RetryLimitTests {
             case .perform:
                 let _: TestUser = try await client.perform(request: userRequest(client))
             case .routePerform:
-                // A route's handler applies to the route, whatever its result type.
-                _ = try await configure(Route<PagedObject<[Int]>>(path: "users/123", method: .GET, apiClient: client)).perform()
+                _ = try await configured(Route<TestUser>(path: "users/123", method: .GET, apiClient: client)).perform()
             case .emptyRoutePerform:
-                try await EmptyRoute(path: "users/123", method: .GET, apiClient: client).perform()
+                try await configured(EmptyRoute(path: "users/123", method: .GET, apiClient: client)).perform()
             case .fetchAllPages:
                 let result: PagedFetchResult<Int> = try await pagedRoute.fetchAllPages()
                 return result.failedPages.first?.error

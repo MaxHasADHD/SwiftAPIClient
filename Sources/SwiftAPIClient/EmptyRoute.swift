@@ -7,7 +7,7 @@ import Foundation
 
 // MARK: - No data response
 
-public struct EmptyRoute: Sendable {
+public struct EmptyRoute: RequestRoute, Sendable {
     private let apiClient: APIClient
 
     public var path: String
@@ -19,6 +19,8 @@ public struct EmptyRoute: Sendable {
 
     /// Replaces the client's base URL for this route. See `APIClient.mutableRequest`.
     public var baseURL: URL?
+
+    public var errorHandler: (@Sendable (RequestFailure) -> FailureResponse)?
 
     // MARK: - Lifecycle
 
@@ -61,12 +63,12 @@ public struct EmptyRoute: Sendable {
     // MARK: - Perform
 
     public func perform() async throws {
-        try await send(errorHandler: nil)
+        try await send(errorHandler: errorHandler)
     }
 
     /// Sends the request with `APIClient.defaultErrorHandler(retryLimit:)` in place of the
-    /// client's `errorHandler`.
-    @available(*, deprecated, message: "Set the retry limit for every request with Configuration(errorHandler: APIClient.defaultErrorHandler(retryLimit:)).")
+    /// route's or client's error handler.
+    @available(*, deprecated, message: "Use errorHandler(APIClient.defaultErrorHandler(retryLimit:)) on the route, or set the retry limit for every request with Configuration(errorHandler:).")
     public func perform(retryLimit: Int) async throws {
         try await send(errorHandler: APIClient.defaultErrorHandler(retryLimit: retryLimit))
     }

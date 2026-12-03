@@ -21,7 +21,7 @@ open class APIClient: @unchecked Sendable {
         /// Decides whether a failed request is retried, fails, or stops a paged fetch.
         /// Defaults to `APIClient.defaultErrorHandler()`, which sends a rate-limited request
         /// up to 3 times; pass `APIClient.defaultErrorHandler(retryLimit:)` to set another limit
-        /// for every request. A route can replace it with `Route.errorHandler(_:)`.
+        /// for every request. A `Route` or `EmptyRoute` can replace it with `errorHandler(_:)`.
         public let errorHandler: @Sendable (RequestFailure) -> FailureResponse
         public let dateDecodingStrategy: JSONDecoder.DateDecodingStrategy
 

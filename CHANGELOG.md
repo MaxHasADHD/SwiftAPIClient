@@ -13,14 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RequestFailure` with the request, the `HTTPURLResponse`, the body, the error the
   `ResponseHandler` threw and the attempt number, so it can follow an API's own guidance on when to
   resume. Set one for the client with `Configuration(errorHandler:)`, or for one route with
-  `Route.errorHandler(_:)`; `APIClient.errorResponse(to:)` runs the client's. The default,
+  `errorHandler(_:)` on a `Route` or `EmptyRoute` (both `RequestRoute`s);
+  `APIClient.errorResponse(to:)` runs the client's. The default,
   `APIClient.defaultErrorHandler(retryLimit:)`, keeps the existing behaviour: wait out
   `APIError.retry(after:)` plus 0–30 seconds of jitter while attempts remain (3 unless given another
   limit), and fail the rest. `.fail` on a page lets `fetchAllPages` carry on with the other pages;
   `pagedResults` ends with the error.
 - **A retry limit for every request.** The retry limit is a setting of the default error handler, so
   `Configuration(errorHandler: APIClient.defaultErrorHandler(retryLimit:))` sets it for the whole
-  client, and `Route.errorHandler(APIClient.defaultErrorHandler(retryLimit:))` for one route.
+  client, and `.errorHandler(APIClient.defaultErrorHandler(retryLimit:))` on a route for that route.
 - **A paged fetch can stop early.** When a page's handler answers `.stop`, `fetchAllPages` sends no
   more pages, cancels the ones in flight and returns the pages that arrived, with the error in
   `PagedFetchResult.stopError` and `isComplete` false. `pagedResults` sends no more pages and

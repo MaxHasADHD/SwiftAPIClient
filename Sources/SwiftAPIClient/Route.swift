@@ -6,7 +6,7 @@
 import Foundation
 import os
 
-public struct Route<T: Codable & Hashable & Sendable>: Sendable {
+public struct Route<T: Codable & Hashable & Sendable>: RequestRoute, Sendable {
 
     // MARK: - Properties
 
@@ -26,7 +26,7 @@ public struct Route<T: Codable & Hashable & Sendable>: Sendable {
     /// Replaces the client's base URL for this route. See `APIClient.mutableRequest`.
     public var baseURL: URL?
 
-    private var errorHandler: (@Sendable (RequestFailure) -> FailureResponse)?
+    public var errorHandler: (@Sendable (RequestFailure) -> FailureResponse)?
 
     // MARK: - Lifecycle
 
@@ -81,17 +81,6 @@ public struct Route<T: Codable & Hashable & Sendable>: Sendable {
     public func limit(_ limit: Int?) -> Self {
         var copy = self
         copy.limit = limit
-        return copy
-    }
-
-    // MARK: - Failure handling
-
-    /// Replaces the client's `errorHandler` for this request, and for every page of a paged fetch.
-    /// Pass `APIClient.defaultErrorHandler(retryLimit:)` to change only the retry limit. To adjust
-    /// the client's decision rather than replace it, call `APIClient.errorResponse(to:)` from the handler.
-    public func errorHandler(_ handler: @escaping @Sendable (RequestFailure) -> FailureResponse) -> Self {
-        var copy = self
-        copy.errorHandler = handler
         return copy
     }
 
