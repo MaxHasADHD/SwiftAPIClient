@@ -246,7 +246,7 @@ extension Route where T: PagedObjectProtocol {
                     do {
                         return (index, .success(try await self.page(index).send().object), false)
                     } catch {
-                        return (index, .failure(error), Task.isCancelled)
+                        return (index, .failure(error), Self.isCancellation(error))
                     }
                 }
             }
@@ -316,6 +316,10 @@ extension Route where T: PagedObjectProtocol {
     ) async throws -> PagedFetchResult<Element> where T.Type == PagedObject<[Element]>.Type {
         try await errorHandler(APIClient.defaultErrorHandler(retryLimit: retryLimit))
             .fetchAllPages(maxConcurrentRequests: maxConcurrentRequests)
+    }
+
+    private static func isCancellation(_ error: any Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
     /// Stream paged results one at a time.
