@@ -376,25 +376,22 @@ print("Page \(page.currentPage) of \(page.pageCount): \(page.object.count) users
 let result: PagedFetchResult<User> = try await client.listUsers().limit(100).fetchAllPages()
 let allUsers = result.items
 
-// A page failing mid-fetch doesn't silently truncate the data set — the
-// partial result reports exactly which pages are missing. (A first-page
-// failure throws instead: nothing was fetched.)
+// A page failing mid-fetch doesn't silently truncate the data set: isComplete
+// is false, and failedPages lists the pages that were sent and failed. (A
+// first-page failure throws instead: nothing was fetched.)
 if !result.isComplete {
-    print("Missing pages: \(result.failedPages.map(\.page)) of \(result.totalPages)")
+    print("Failed pages: \(result.failedPages.map(\.page)) of \(result.totalPages)")
 }
 
 // When a page's error handler answers .stop, no more pages are sent and the
 // ones in flight are cancelled. The result keeps the pages that arrived, and
-// stopError says why the fetch ended. (pagedResults finishes with that error.)
+// stopError says why the fetch ended. Pages that were never sent aren't in
+// failedPages. (pagedResults finishes with that error.) To stop rather than
+// sit out a long rate-limit cooldown, see "Deciding what happens to a failed
+// request" below.
 if let stopError = result.stopError {
     print("Stopped early: \(stopError)")
 }
-
-// Against APIs with long rate-limit cooldowns (Trakt waits 5 minutes),
-// turn retries off to fail fast instead of sleeping out the cooldown.
-let fastFail = try await client.listUsers().limit(100)
-    .errorHandler(APIClient.defaultErrorHandler(retryLimit: 0))
-    .fetchAllPages()
 
 // Streamed page-by-page
 for try await batch in client.listUsers().limit(100).pagedResults() {

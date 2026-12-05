@@ -288,7 +288,7 @@ struct PaginationTests {
         let fetch = Task { () -> PagedFetchResult<Int> in try await route.fetchAllPages() }
         try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 5, 6] }
         pageTwo.open()
-        let result = try await fetch.value
+        let result = try await valueCancellingWithTest(fetch)
 
         #expect(result.items == Set(items(onPage: 1)))
         #expect(result.isComplete == false)
@@ -314,7 +314,7 @@ struct PaginationTests {
         let fetch = Task { () -> PagedFetchResult<Int> in try await route.fetchAllPages() }
         try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 5, 6] }
         pageTwo.open()
-        let result = try await fetch.value
+        let result = try await valueCancellingWithTest(fetch)
 
         #expect(result.failedPages.map(\.page) == [2])
         #expect(result.stopError as? APIError == .serverError)
@@ -362,7 +362,7 @@ struct PaginationTests {
         try await mockPages(session, count: 30, heldPages: 3...30, replacing: [2: rateLimited(page: 2, retryAfter: 300, hold: .until(pageTwo))])
         let route = routeStoppingOnLongWaits(session)
 
-        let stream = Task { () -> (received: [[Int]], thrown: (any Error)?) in
+        let stream = Task { () async throws -> (received: [[Int]], thrown: (any Error)?) in
             var received: [[Int]] = []
             do {
                 for try await batch in route.pagedResults() as AsyncThrowingStream<[Int], Error> {
@@ -375,7 +375,7 @@ struct PaginationTests {
         }
         try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 5, 6] }
         pageTwo.open()
-        let (received, thrown) = await stream.value
+        let (received, thrown) = try await valueCancellingWithTest(stream)
 
         #expect(received == [items(onPage: 1)])
         #expect(retryAfter(thrown) == 300)
@@ -469,6 +469,16 @@ struct PaginationTests {
     private func retryAfter(_ error: (any Error)?) -> TimeInterval? {
         guard case .retry(let after)? = error as? APIError else { return nil }
         return after
+    }
+
+    /// Awaits `task`, cancelling it when the test is cancelled, so a fetch that never ends
+    /// is stopped by the test's time limit too.
+    private func valueCancellingWithTest<Success: Sendable>(_ task: Task<Success, any Error>) async throws -> Success {
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     /// Polls until `condition` holds. A test that never gets there is ended by its time limit.

@@ -90,10 +90,10 @@ public struct PagedFetchResult<Element: Hashable & Sendable>: Sendable {
 
     /// All items from the pages that succeeded.
     public let items: Set<Element>
-    /// Pages that failed after exhausting their retries, in page order.
+    /// Pages whose error handler gave up on them, in page order.
     /// Empty when the fetch is complete.
     public let failedPages: [PageFailure]
-    /// The total number of pages the fetch attempted, as reported by the server.
+    /// The total number of pages the server reported.
     public let totalPages: Int
     /// The error of the page whose error handler answered `.stop`. The fetch sent no
     /// pages after it and cancelled the ones in flight, so pages missing from `items`

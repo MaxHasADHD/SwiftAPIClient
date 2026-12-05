@@ -345,8 +345,6 @@ open class APIClient: @unchecked Sendable {
                 try handleResponse(response: response)
                 return (data, response)
             } catch {
-                // Otherwise unreachable: `handleResponse` sees only the
-                // `URLResponse`, and `perform` throws here before decoding `data`.
                 logErrorBody(data, for: currentRequest, response: response)
 
                 // Only attempt token refresh for authenticated requests.
