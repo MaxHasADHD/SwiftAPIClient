@@ -437,7 +437,7 @@ Headers your server doesn't send will simply produce `nil` on the corresponding 
 
 ## Automatic Retry
 
-The library automatically handles rate limiting (429) responses with `retry-after` headers. By default a rate-limited request is sent up to 3 times:
+The library automatically handles rate limiting (429) responses with `retry-after` headers: it waits exactly as long as the header asks, then sends the request again. By default a rate-limited request is sent up to 3 times:
 
 ```swift
 let user: User = try await client.perform(request: request)

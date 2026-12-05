@@ -15,10 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resume. Set one for the client with `Configuration(errorHandler:)`, or for one route with
   `errorHandler(_:)` on a `Route` or `EmptyRoute` (both `RequestRoute`s);
   `APIClient.errorResponse(to:)` runs the client's. The default,
-  `APIClient.defaultErrorHandler(retryLimit:)`, keeps the existing behaviour: wait out
-  `APIError.retry(after:)` plus 0–30 seconds of jitter while attempts remain (3 unless given another
-  limit), and fail the rest. `.fail` on a page lets `fetchAllPages` carry on with the other pages;
-  `pagedResults` ends with the error.
+  `APIClient.defaultErrorHandler(retryLimit:)`, waits out `APIError.retry(after:)` while attempts
+  remain (3 unless given another limit), and fails the rest. `.fail` on a page lets `fetchAllPages`
+  carry on with the other pages; `pagedResults` ends with the error.
 - **A retry limit for every request.** The retry limit is a setting of the default error handler, so
   `Configuration(errorHandler: APIClient.defaultErrorHandler(retryLimit:))` sets it for the whole
   client, and `.errorHandler(APIClient.defaultErrorHandler(retryLimit:))` on a route for that route.
@@ -26,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   more pages, cancels the ones in flight and returns the pages that arrived, with the error in
   `PagedFetchResult.stopError` and `isComplete` false. `pagedResults` sends no more pages and
   finishes with that error. A first-page failure still throws.
+
+### Removed
+- **Retry jitter.** The default error handler waits exactly the server's `Retry-After` instead of
+  adding a random 0–30 seconds to it.
 
 ### Deprecated
 - **The `retryLimit:` parameters** of `APIClient.perform(request:retryLimit:)`,

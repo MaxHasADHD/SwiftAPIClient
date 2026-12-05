@@ -16,16 +16,12 @@ struct FailureHandlingTests {
 
     // MARK: - Default handler
 
-    @Test("The default handler waits out a Retry-After, plus up to 30 seconds of jitter, while attempts remain")
+    @Test("The default handler waits exactly the Retry-After while attempts remain")
     func defaultRetriesWhileAttemptsRemain() {
         let handler = APIClient.defaultErrorHandler(retryLimit: 3)
         for attempt in 1...2 {
             let response = handler(failure(APIError.retry(after: 10), attempt: attempt))
-            guard case .retry(let delay) = response else {
-                Issue.record("Expected .retry on attempt \(attempt), got \(response)")
-                continue
-            }
-            #expect((10...40).contains(delay))
+            #expect(response == .retry(after: 10), "attempt \(attempt)")
         }
     }
 

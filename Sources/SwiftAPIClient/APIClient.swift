@@ -255,16 +255,14 @@ open class APIClient: @unchecked Sendable {
         Self.logger.error("HTTP \(status, privacy: .public) \(path, privacy: .public): \(body, privacy: .public)")
     }
 
-    /// Makes the library's error handler: it waits out an ``APIError/retry(after:)`` plus
-    /// 0–30 seconds of jitter while `failure.attempt` is below `retryLimit`, and fails every
-    /// other error. The jitter keeps concurrent requests that were all rate limited at once
-    /// from retrying at the same moment.
+    /// Makes the library's error handler: it waits out an ``APIError/retry(after:)`` while
+    /// `failure.attempt` is below `retryLimit`, and fails every other error.
     public static func defaultErrorHandler(retryLimit: Int = 3) -> @Sendable (RequestFailure) -> FailureResponse {
         { failure in
             guard case .retry(let retryDelay) = failure.error as? APIError,
                   failure.attempt < retryLimit
             else { return .fail }
-            return .retry(after: retryDelay + TimeInterval.random(in: 0...30))
+            return .retry(after: retryDelay)
         }
     }
 
