@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 @testable import SwiftAPIClient
 
 extension RequestMocking {
@@ -55,5 +56,38 @@ extension RequestMocking.MockedResponse {
         self.hold = hold
         self.customResponse = nil
         self.requestMatcher = requestMatcher
+    }
+}
+
+extension RequestMocking.MockedResponse {
+    /// A 429 answer for `urlString` with a `Retry-After` of `retryAfter` seconds.
+    ///
+    /// With `firstRequestOnly`, only the first request for the URL is answered 429;
+    /// later requests fall through to the session's other mock for that URL. This counts
+    /// matcher calls, so it relies on the session evaluating a matcher once per request.
+    static func rateLimited(
+        urlString: String,
+        retryAfter: TimeInterval,
+        hold: RequestMocking.Hold? = nil,
+        firstRequestOnly: Bool = false
+    ) throws -> Self {
+        var firstRequest: (@Sendable (URLRequest) -> Bool)?
+        if firstRequestOnly {
+            let answered = OSAllocatedUnfairLock(initialState: false)
+            firstRequest = { _ in
+                answered.withLock { answered in
+                    defer { answered = true }
+                    return !answered
+                }
+            }
+        }
+        return try Self(
+            urlString: urlString,
+            result: .success(Data()),
+            httpCode: 429,
+            headers: [.retry(retryAfter)],
+            hold: hold,
+            requestMatcher: firstRequest
+        )
     }
 }
