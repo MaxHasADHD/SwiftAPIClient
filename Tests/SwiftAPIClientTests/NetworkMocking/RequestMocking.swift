@@ -18,11 +18,29 @@ actor MockSession {
     private let id = UUID()
     private let timeout: TimeInterval
 
+    /// Every request this session received, in arrival order. A body URLSession
+    /// delivered as a stream is in `httpBody`.
+    private(set) var requests: [URLRequest] = []
     /// URLs of every request this session received, in arrival order.
-    private(set) var requestedURLs: [URL] = []
+    var requestedURLs: [URL] { requests.compactMap(\.url) }
     /// URLs of requests cancelled before their mocked response was delivered.
     private(set) var cancelledURLs: [URL] = []
-    
+
+    private struct InFlight {
+        var current = 0
+        var peak = 0
+    }
+
+    /// Behind a lock rather than the actor so a request leaves the count in the same
+    /// step as its response is delivered, with no suspension in between.
+    private let inFlight = OSAllocatedUnfairLock(initialState: InFlight())
+
+    /// Requests received and not yet answered or cancelled. A request whose response
+    /// was delivered is no longer in flight, whatever the client does about that response.
+    nonisolated var requestsInFlight: Int { inFlight.withLock(\.current) }
+    /// The most requests that were ever in flight at once.
+    nonisolated var peakRequestsInFlight: Int { inFlight.withLock(\.peak) }
+
     /// `timeout` is the URLSession's request and resource timeout.
     init(timeout: TimeInterval = 2) {
         self.timeout = timeout
@@ -34,23 +52,27 @@ actor MockSession {
         mocks.append(mock)
     }
     
-    /// Replace all mocks for a given URL
-    func replace(mock: RequestMocking.MockedResponse) {
-        mocks.removeAll(where: { $0.url == mock.url })
-        mocks.append(mock)
-    }
-    
     /// Remove all mocks from this session
     func removeAllMocks() {
         mocks.removeAll()
     }
 
-    func recordRequest(to url: URL) {
-        requestedURLs.append(url)
+    func record(_ request: URLRequest) {
+        requests.append(request)
+        inFlight.withLock { inFlight in
+            inFlight.current += 1
+            inFlight.peak = max(inFlight.peak, inFlight.current)
+        }
+    }
+
+    /// Call just before delivering a recorded request's response or failure.
+    nonisolated func willAnswerRequest() {
+        inFlight.withLock { $0.current -= 1 }
     }
 
     func recordCancellation(of url: URL) {
         cancelledURLs.append(url)
+        inFlight.withLock { $0.current -= 1 }
     }
     
     /// Find a mock for the given request. When multiple mocks share a URL,
@@ -133,6 +155,7 @@ final class SessionBoundMocking: URLProtocol, @unchecked Sendable {
     }
     
     override func startLoading() {
+        let received = request.readingBodyStream()
         let task = Task {
             guard let sessionIDString = self.request.value(forHTTPHeaderField: "X-Mock-ID"),
                   let sessionID = UUID(uuidString: sessionIDString),
@@ -145,15 +168,14 @@ final class SessionBoundMocking: URLProtocol, @unchecked Sendable {
                 return
             }
             
-            if let url = self.request.url {
-                await mockSession.recordRequest(to: url)
-            }
+            await mockSession.record(received)
 
-            guard let mock = await mockSession.mock(for: self.request),
+            guard let mock = await mockSession.mock(for: received),
                   let url = self.request.url,
                   let response = mock.customResponse ??
                     HTTPURLResponse(url: url, statusCode: mock.httpCode, httpVersion: "HTTP/1.1", headerFields: mock.headers)
             else {
+                mockSession.willAnswerRequest()
                 self.client?.urlProtocol(self, didFailWithError: NSError(
                     domain: "MockSession",
                     code: -1,
@@ -174,6 +196,7 @@ final class SessionBoundMocking: URLProtocol, @unchecked Sendable {
                 }
             }
             
+            mockSession.willAnswerRequest()
             self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             
             switch mock.result {
@@ -241,6 +264,27 @@ extension RequestMocking {
                 return mock.url.compareComponents(url)
             }
         }
+    }
+}
+
+private extension URLRequest {
+    /// URLSession hands a URLProtocol the request body as a stream that can be read once.
+    /// Returns the request with that stream read into `httpBody`, or unchanged if reading fails.
+    func readingBodyStream() -> URLRequest {
+        guard httpBody == nil, let stream = httpBodyStream else { return self }
+        stream.open()
+        defer { stream.close() }
+        var body = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count < 0 { return self }
+            if count == 0 { break }
+            body.append(buffer, count: count)
+        }
+        var request = self
+        request.httpBody = body
+        return request
     }
 }
 

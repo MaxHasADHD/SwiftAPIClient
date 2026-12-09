@@ -250,13 +250,7 @@ struct PaginationTests {
         try await mock(session, url: "https://api.example.com/items?page=1", items: [1, 2],
                        headers: [.contentType, .page(1), .pageCount(2)])
         // Page 2 is rate-limited with a 5-minute cooldown.
-        let rateLimited = try RequestMocking.MockedResponse(
-            urlString: "https://api.example.com/items?page=2",
-            result: .success(Data()),
-            httpCode: 429,
-            headers: [.retry(300)]
-        )
-        await session.add(mock: rateLimited)
+        try await session.add(mock: .rateLimited(urlString: "https://api.example.com/items?page=2", retryAfter: 300))
 
         let route = Route<PagedObject<[Int]>>(
             path: "items",
@@ -282,13 +276,13 @@ struct PaginationTests {
     func stopEndsFetchAllPages() async throws {
         let session = MockSession(timeout: 120)
         let pageTwo = MockGate()
-        try await mockPages(session, count: 30, heldPages: 3...30, replacing: [2: rateLimited(page: 2, retryAfter: 300, hold: .until(pageTwo))])
+        try await mockPages(session, count: 30, replacing: [2: rateLimited(page: 2, retryAfter: 300, hold: .until(pageTwo))]) { $0 >= 3 ? .untilCancelled : nil }
         let route = routeStoppingOnLongWaits(session)
 
         let fetch = Task { () -> PagedFetchResult<Int> in try await route.fetchAllPages() }
         try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 5, 6] }
         pageTwo.open()
-        let result = try await valueCancellingWithTest(fetch)
+        let result = try await fetch.valueCancellingWithTest()
 
         #expect(result.items == Set(items(onPage: 1)))
         #expect(result.isComplete == false)
@@ -304,7 +298,7 @@ struct PaginationTests {
     func cancelledPagesSkipErrorHandler() async throws {
         let session = MockSession(timeout: 120)
         let pageTwo = MockGate()
-        try await mockPages(session, count: 30, heldPages: 3...30, replacing: [2: failing(page: 2, httpCode: 500, hold: .until(pageTwo))])
+        try await mockPages(session, count: 30, replacing: [2: failing(page: 2, httpCode: 500, hold: .until(pageTwo))]) { $0 >= 3 ? .untilCancelled : nil }
         let client = APIClient(
             configuration: APIClient.Configuration(baseURL: baseURL, errorHandler: { _ in .stop }),
             session: session.urlSession
@@ -314,7 +308,7 @@ struct PaginationTests {
         let fetch = Task { () -> PagedFetchResult<Int> in try await route.fetchAllPages() }
         try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 5, 6] }
         pageTwo.open()
-        let result = try await valueCancellingWithTest(fetch)
+        let result = try await fetch.valueCancellingWithTest()
 
         #expect(result.failedPages.map(\.page) == [2])
         #expect(result.stopError as? APIError == .serverError)
@@ -359,7 +353,7 @@ struct PaginationTests {
     func stopEndsPagedResults() async throws {
         let session = MockSession(timeout: 120)
         let pageTwo = MockGate()
-        try await mockPages(session, count: 30, heldPages: 3...30, replacing: [2: rateLimited(page: 2, retryAfter: 300, hold: .until(pageTwo))])
+        try await mockPages(session, count: 30, replacing: [2: rateLimited(page: 2, retryAfter: 300, hold: .until(pageTwo))]) { $0 >= 3 ? .untilCancelled : nil }
         let route = routeStoppingOnLongWaits(session)
 
         let stream = Task { () async throws -> (received: [[Int]], thrown: (any Error)?) in
@@ -375,12 +369,105 @@ struct PaginationTests {
         }
         try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 5, 6] }
         pageTwo.open()
-        let (received, thrown) = try await valueCancellingWithTest(stream)
+        let (received, thrown) = try await stream.valueCancellingWithTest()
 
         #expect(received == [items(onPage: 1)])
         #expect(retryAfter(thrown) == 300)
         try await waitUntil { await cancelledPages(session) == [3, 4, 5, 6] }
         #expect(await requestedPages(session) == [1, 2, 3, 4, 5, 6])
+    }
+
+    // MARK: - Rate-limited pages
+
+    @Test("A rate-limited page is sent again while the other pages carry on, and the result is complete", .timeLimit(.minutes(1)))
+    func rateLimitedPageDoesNotFailTheFetch() async throws {
+        let session = MockSession(timeout: 120)
+        let pageFourAgain = MockGate()
+        try await mockPages(session, count: 8) { $0 == 4 ? .until(pageFourAgain) : nil }
+        await session.add(mock: try rateLimitedOnce(page: 4))
+        let route = route(session)
+
+        let fetch = Task { () -> PagedFetchResult<Int> in try await route.fetchAllPages() }
+        // Every other page has been requested while page 4 is still unanswered.
+        try await waitUntil { await requestedPages(session) == [1, 2, 3, 4, 4, 5, 6, 7, 8] }
+        pageFourAgain.open()
+        let result = try await fetch.valueCancellingWithTest()
+
+        #expect(result.isComplete)
+        #expect(result.failedPages.isEmpty)
+        #expect(result.stopError == nil)
+        #expect(result.items == Set((1...8).flatMap(items(onPage:))))
+        #expect(await requestedPages(session) == [1, 2, 3, 4, 4, 5, 6, 7, 8])
+    }
+
+    @Test("At most 5 pages are in flight: the next page is requested only when one answers", .timeLimit(.minutes(1)))
+    func atMostFivePagesInFlight() async throws {
+        let session = MockSession(timeout: 120)
+        let pageTwo = MockGate()
+        let rest = MockGate()
+        try await mockPages(session, count: 30) { page in
+            switch page {
+            case 1: nil
+            case 2: .until(pageTwo)
+            default: .until(rest)
+            }
+        }
+        let route = route(session)
+
+        let fetch = Task { () -> PagedFetchResult<Int> in try await route.fetchAllPages() }
+        try await waitUntil { await requestedPages(session).count >= 6 }
+        #expect(await requestedPages(session) == [1, 2, 3, 4, 5, 6])
+        pageTwo.open()
+        try await waitUntil { await requestedPages(session).count >= 7 }
+        #expect(await requestedPages(session) == Array(1...7))
+        rest.open()
+        let result = try await fetch.valueCancellingWithTest()
+
+        #expect(result.isComplete)
+        #expect(result.items == Set((1...30).flatMap(items(onPage:))))
+        #expect(await requestedPages(session) == Array(1...30))
+        // Page 1 is fetched alone and answered before any other page is requested,
+        // so the peak is the pages after it that were in flight together.
+        #expect(session.peakRequestsInFlight == 5)
+    }
+
+    @Test("Five pages rate limited together keep their slots through the wait, are sent again, and the remaining pages follow five at a time", .timeLimit(.minutes(1)))
+    func fiveRateLimitedPagesWaitThenResume() async throws {
+        let session = MockSession(timeout: 120)
+        let resume = MockGate()
+        let tail = MockGate()
+        try await mockPages(session, count: 12) { page in
+            switch page {
+            case 1: nil
+            case 2...6: .until(resume)
+            default: .until(tail)
+            }
+        }
+        for page in 2...6 {
+            await session.add(mock: try rateLimitedOnce(page: page))
+        }
+        let route = route(session)
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let fetch = Task { () -> PagedFetchResult<Int> in try await route.fetchAllPages() }
+        // All five have waited and been sent again, and no page beyond them was requested meanwhile.
+        try await waitUntil { await requestedPages(session).count >= 11 }
+        #expect(await requestedPages(session) == [1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6])
+        #expect(clock.now - start >= .seconds(1))
+        resume.open()
+        try await waitUntil { await requestedPages(session).count >= 16 }
+        #expect(await requestedPages(session) == [1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11])
+        tail.open()
+        let result = try await fetch.valueCancellingWithTest()
+
+        #expect(result.isComplete)
+        #expect(result.failedPages.isEmpty)
+        #expect(result.items == Set((1...12).flatMap(items(onPage:))))
+        #expect(await requestedPages(session) == [1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12])
+        // A page answered 429 is not in flight in the mock while it waits, so a client that
+        // freed its slot would have later pages held in flight when the five are sent again.
+        #expect(session.peakRequestsInFlight == 5)
     }
 
     // MARK: - Paged mocks
@@ -410,13 +497,13 @@ struct PaginationTests {
         Array((page - 1) * 10 ..< page * 10)
     }
 
-    /// Mocks `count` pages of ten items each. Pages in `heldPages` never answer;
-    /// they end only when the client cancels them.
+    /// Mocks `count` pages of ten items each. `hold` says how each page number's answer
+    /// is held back, if at all; a page in `replacements` is mocked by its replacement alone.
     private func mockPages(
         _ session: MockSession,
         count: Int,
-        heldPages: ClosedRange<Int>? = nil,
-        replacing replacements: [Int: RequestMocking.MockedResponse] = [:]
+        replacing replacements: [Int: RequestMocking.MockedResponse] = [:],
+        hold: (Int) -> RequestMocking.Hold? = { _ in nil }
     ) async throws {
         for page in 1...count {
             if let replacement = replacements[page] {
@@ -427,20 +514,18 @@ struct PaginationTests {
                 urlString: pageURL(page),
                 result: .success(JSONEncoder().encode(items(onPage: page))),
                 headers: [.contentType, .page(page), .pageCount(count)],
-                hold: heldPages?.contains(page) == true ? .untilCancelled : nil
+                hold: hold(page)
             )
             await session.add(mock: mock)
         }
     }
 
     private func rateLimited(page: Int, retryAfter: TimeInterval, hold: RequestMocking.Hold? = nil) throws -> RequestMocking.MockedResponse {
-        try RequestMocking.MockedResponse(
-            urlString: pageURL(page),
-            result: .success(Data()),
-            httpCode: 429,
-            headers: [.retry(retryAfter)],
-            hold: hold
-        )
+        try .rateLimited(urlString: pageURL(page), retryAfter: retryAfter, hold: hold)
+    }
+
+    private func rateLimitedOnce(page: Int, retryAfter: TimeInterval = 1) throws -> RequestMocking.MockedResponse {
+        try .rateLimited(urlString: pageURL(page), retryAfter: retryAfter, firstRequestOnly: true)
     }
 
     private func failing(page: Int, httpCode: Int, hold: RequestMocking.Hold? = nil) throws -> RequestMocking.MockedResponse {
@@ -469,16 +554,6 @@ struct PaginationTests {
     private func retryAfter(_ error: (any Error)?) -> TimeInterval? {
         guard case .retry(let after)? = error as? APIError else { return nil }
         return after
-    }
-
-    /// Awaits `task`, cancelling it when the test is cancelled, so a fetch that never ends
-    /// is stopped by the test's time limit too.
-    private func valueCancellingWithTest<Success: Sendable>(_ task: Task<Success, any Error>) async throws -> Success {
-        try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
     }
 
     /// Polls until `condition` holds. A test that never gets there is ended by its time limit.

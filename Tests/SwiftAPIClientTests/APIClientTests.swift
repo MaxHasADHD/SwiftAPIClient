@@ -250,65 +250,83 @@ struct APIClientRetryTests {
     
     let baseURL = URL(string: "https://api.example.com")!
     
-    @Test("Automatically retries on 429 with retry-after header")
-    func automaticRetry() async throws {
-        // Setup
+    @Test("A rate-limited request waits out Retry-After, then the same request is sent again and succeeds", .timeLimit(.minutes(1)))
+    func rateLimitedRequestIsResentAfterTheWait() async throws {
         let mockSession = MockSession()
         let testUser = TestUser(id: "123", name: "Test User")
-        let jsonData = try JSONEncoder().encode(testUser)
-        
-        // First request returns 429 with retry-after
-        let rateLimitMock = try RequestMocking.MockedResponse(
+        try await mockSession.add(mock: .rateLimited(urlString: "https://api.example.com/users/123", retryAfter: 1, firstRequestOnly: true))
+        await mockSession.add(mock: try RequestMocking.MockedResponse(
             urlString: "https://api.example.com/users/123",
-            result: .success(Data()),
-            httpCode: 429,
-            headers: [.retry(1)] // 1 second retry
-        )
-        await mockSession.add(mock: rateLimitMock)
-        
-        let configuration = APIClient.Configuration(baseURL: baseURL, errorHandler: APIClient.defaultErrorHandler(retryLimit: 2))
+            result: .success(JSONEncoder().encode(testUser))
+        ))
         let client = APIClient(
-            configuration: configuration,
+            configuration: APIClient.Configuration(baseURL: baseURL),
             session: mockSession.urlSession
         )
-        
+        var request = try await client.mutableRequest(
+            forPath: "users/123",
+            isAuthorized: false,
+            withHTTPMethod: .POST,
+            body: testUser
+        )
+        request.setValue("abc", forHTTPHeaderField: "X-Request-ID")
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        let result: TestUser = try await client.perform(request: request)
+        let elapsed = clock.now - start
+
+        #expect(result == testUser)
+        #expect(elapsed >= .seconds(1))
+        let sent = await mockSession.requests
+        try #require(sent.count == 2)
+        #expect(sent[0].httpMethod == "POST")
+        #expect(sent[0].value(forHTTPHeaderField: "X-Request-ID") == "abc")
+        #expect(try JSONDecoder().decode(TestUser.self, from: #require(sent[0].httpBody)) == testUser)
+        #expect(sent[1].url == sent[0].url)
+        #expect(sent[1].httpMethod == sent[0].httpMethod)
+        #expect(sent[1].allHTTPHeaderFields == sent[0].allHTTPHeaderFields)
+        #expect(sent[1].httpBody == sent[0].httpBody)
+    }
+
+    @Test("Cancelling a request that is waiting out Retry-After ends it as cancelled and it is not sent again", .timeLimit(.minutes(1)))
+    func cancellingDuringTheWaitEndsTheRequest() async throws {
+        let mockSession = MockSession()
+        // A wait far longer than the test's time limit: the request can only end by being cancelled.
+        try await mockSession.add(mock: .rateLimited(urlString: "https://api.example.com/users/123", retryAfter: 300))
+        let waitStarted = MockGate()
+        let client = APIClient(
+            configuration: APIClient.Configuration(baseURL: baseURL, errorHandler: { failure in
+                waitStarted.open()
+                return APIClient.defaultErrorHandler()(failure)
+            }),
+            session: mockSession.urlSession
+        )
         let request = try await client.mutableRequest(
             forPath: "users/123",
             isAuthorized: false,
             withHTTPMethod: .GET
         )
-        
-        // Start the request
+
         let task = Task {
             try await client.perform(request: request) as TestUser
         }
-        
-        // After a short delay, replace the mock with a successful response
-        try await Task.sleep(for: .seconds(0.5))
-        let successMock = try RequestMocking.MockedResponse(
-            urlString: "https://api.example.com/users/123",
-            result: .success(jsonData),
-            httpCode: 200
-        )
-        await mockSession.replace(mock: successMock)
-        
-        // Wait for result
-        let result = try await task.value
-        
-        // Verify
-        #expect(result.id == "123")
-        #expect(result.name == "Test User")
+        try await task.cancellingWithTest { try await waitStarted.wait() }
+        task.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+        #expect(await mockSession.requestedURLs.count == 1)
     }
-    
+
     @Test("Throws error after retry limit exceeded")
     func retryLimitExceeded() async throws {
         // Setup
         let mockSession = MockSession()
-        let mock = try RequestMocking.MockedResponse(
+        let mock = try RequestMocking.MockedResponse.rateLimited(
             urlString: "https://api.example.com/users/123",
-            result: .success(Data()),
-            httpCode: 429,
-            headers: [.retry(0.1)] // Very short retry
+            retryAfter: 0.1 // Very short retry
         )
         await mockSession.add(mock: mock)
         

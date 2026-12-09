@@ -205,7 +205,7 @@ struct FailureHandlingTests {
     }
 
     private func rateLimited(retryAfter: TimeInterval) throws -> RequestMocking.MockedResponse {
-        try RequestMocking.MockedResponse(urlString: userURL, result: .success(Data()), httpCode: 429, headers: [.retry(retryAfter)])
+        try .rateLimited(urlString: userURL, retryAfter: retryAfter)
     }
 
     private func failure(_ error: any Error, attempt: Int = 1) -> RequestFailure {

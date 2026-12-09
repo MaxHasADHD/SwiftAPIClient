@@ -108,12 +108,7 @@ struct RetryLimitTests {
     private func rateLimitedSession() async throws -> MockSession {
         let session = MockSession()
         for url in Set(EntryPoint.allCases.map(\.failingURL)) {
-            await session.add(mock: try RequestMocking.MockedResponse(
-                urlString: url,
-                result: .success(Data()),
-                httpCode: 429,
-                headers: [.retry(300)]
-            ))
+            try await session.add(mock: .rateLimited(urlString: url, retryAfter: 300))
         }
         await session.add(mock: try RequestMocking.MockedResponse(
             urlString: "https://api.example.com/items?page=1",
